@@ -1,48 +1,11 @@
-# carrier
+# Carrier
 
-A central orchestrator that performs **LLM tasks for your work projects** in three
+A central orchestrator that performs **LLM tasks for multiple work projects** in three
 modes — **autonomous**, **semi-autonomous**, and **directed**. It takes input from
 many surfaces (console, web UI, WhatsApp, the projects it operates, or the OS),
 drives a single logical agent across many projects, and gives you git-style
 accept/reject control over every change.
 
-> The design decisions behind this codebase are recorded in the evidence ledger —
-> see [`.evidence/ledger.md`](.evidence/ledger.md). Each major module's docstring
-> links to its ledger record.
-
-## How it fits together
-
-```mermaid
-flowchart LR
-    subgraph Inputs
-        C[Console]
-        W[Web UI]
-        X[WhatsApp worker]
-        P[Project reporters\npy + node SDK]
-        S[schedule / chain\ntiggers]
-    end
-    subgraph carrier core
-        B[Signal Bus] --> R[Agent Runner\nLangGraph]
-        R --> G[Permission Node\nmode + declared surface + allowlist]
-        G --> T[Tool Registry]
-        T --> E[Execution Runner\nsandbox | local]
-        R --> K[ask_user\ninterrupt -> channel]
-    end
-    subgraph workers
-        PW[puppeteer\nNode]
-        WW[whatsapp\nNode]
-    end
-    D[carrier-device\nsidecar on LLM host\nKV save/load]
-    Inputs --> B
-    T -. RPC .-> PW & WW
-    R -. REST .-> D
-```
-
-Key model: **one logical agent, many projects**. Sessions are per-project and
-independently resumable. Every input is a **Signal**
-(`task | steer | query | event | cancel`); a *steer* is applied at the next
-super-step boundary (never mid-tool-call), and a project *event* is triaged
-before it may interrupt a running task.
 
 ## Repository layout
 
@@ -155,11 +118,3 @@ carrier-device serve --core-url http://core:8321 --llama-base-url http://llm:808
 ```bash
 pytest -q
 ```
-
-## Status
-
-This is a v0.1 implementation of the full architecture: every subsystem is
-present and the core loop (signals → permission gate → tools → accept flow,
-plus the worker protocol, SDKs, and KV sidecar) is exercised by the test
-suite. Backend integration against a live LLM, Docker sandbox images, and the
-Meta Cloud API WhatsApp channel are the natural next steps.
