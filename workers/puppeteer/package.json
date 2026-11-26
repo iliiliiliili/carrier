@@ -1,0 +1,14 @@
+{
+  "name": "carrier-worker-puppeteer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Carrier puppeteer worker: headless browser tools for web dev/test.",
+  "main": "worker.js",
+  "bin": { "carrier-worker-puppeteer": "worker.js" },
+  "dependencies": {
+    "puppeteer-core": "^23.0.0"
+  },
+  "scripts": {
+    "postinstall": "node install-chrome.js"
+  }
+}

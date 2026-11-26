@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carrier-device"
+version = "0.1.0"
+description = "Sidecar on the LLM host: device registration + KV cache save/load."
+requires-python = ">=3.10"
+dependencies = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "httpx>=0.27", "pydantic>=2.6"]
+
+[project.scripts]
+carrier-device = "carrier_device.main:main"
+
+[tool.setuptools.packages.find]
+include = ["carrier_device*"]

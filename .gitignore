@@ -1,0 +1,18 @@
+# Evidence project local state (created by `evidence init`)
+# We ignore the *specific* state files (not the whole `.evidence/` dir) so the
+# generated `ledger.md` / `ledger.json` review artifacts remain committable.
+.evidence/ledger.sqlite
+.evidence/index/
+corpus/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Node
+node_modules/
+
+# carrier runtime state (lives under CARRIER_HOME / ~/.carrier, never in repo)

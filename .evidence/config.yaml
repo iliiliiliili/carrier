@@ -1,0 +1,60 @@
+# Evidence project config — created by `evidence init`.
+# Edit freely; every field has a working default. Env overrides use the
+# `EVIDENCE_<SECTION>_<FIELD>` convention (e.g. `EVIDENCE_OLLAMA_REASONING=...`).
+
+# ── Local models (Ollama) ────────────────────────────────────────────────
+ollama:
+  host: http://10.134.47.14:6006
+  reasoning: qwen3.8:27b
+  light: qwen3.8:27b
+  embed: qwen3.8:27b
+  request_timeout: 300
+  think: false              # set true to enable chain-of-thought on thinking models
+  auto_pull: true           # pull missing models from the registry before first use
+  keep_alive: 1h            # keep models loaded in VRAM (0 = unload, 168h = resident)
+
+# ── Retrieval / chunking ─────────────────────────────────────────────────
+retrieval:
+  candidates: 50
+  keep_after_rerank: 15
+  use_bm25: true
+  use_dense: true
+chunking:
+  max_tokens: 800
+  overlap_tokens: 100
+
+# ── Evidence sufficiency gate ────────────────────────────────────────────
+sufficiency:
+  threshold: 70
+  min_evidence_items: 3
+
+# ── External / graph / visual (all optional, all disabled by default) ───
+external:
+  enabled: true
+  # When grounding pulls in an online reference (a DOI from OpenAlex/S2/
+  # Crossref), save the FULL document into the corpus if an OA PDF is
+  # available; otherwise keep just the title + section/DOI.
+  save_online_to_corpus: true
+graph_expansion:
+  enabled: false
+visual:
+  enabled: false
+
+# ── Evidence ledger (cache-first decision records) ───────────────────────
+ledger:
+  enabled: true
+  path: null            # defaults to <data_dir>/ledger.sqlite
+
+# ── MCP server ───────────────────────────────────────────────────────────
+mcp:
+  allow_ingest: false   # gate the mutating `ingest_paper` tool
+  # Set true when a capable MCP client model (VS Code Copilot, etc.) is driving
+  # the conversation: `answer_research` then returns an evidence bundle for the
+  # client to synthesise instead of running Evidence's local generation models.
+  prefer_client_generation: false
+
+# ── Storage ──────────────────────────────────────────────────────────────
+data_dir: ./.evidence    # index + ledger live here
+index_dir: null
+sqlite_db: store.sqlite   # hybrid-retrieval chunk store (the ledger lives in ledger_db)
+corpus_dir: ./corpus    # documents to search (see `evidence ingest`)

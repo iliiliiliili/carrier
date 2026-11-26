@@ -1,0 +1,6 @@
+{
+  "name": "carrier-worker-http",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared HTTP/JSON-RPC server for carrier workers (healthz + /rpc)."
+}

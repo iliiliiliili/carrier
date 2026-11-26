@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vscode/main/extensions/mcp/types/mcpConfig.schema.json",
+  "servers": {
+    "evidence-carrier": {
+      "type": "stdio",
+      "command": "/home/io/miniconda3/envs/evide/bin/evidence-mcp",
+      "args": ["--config", "/home/io/code/carrier/.evidence/config.yaml"],
+      "env": {
+        "EVIDENCE_MCP_ALLOW_INGEST": "0"
+      }
+    }
+  }
+}

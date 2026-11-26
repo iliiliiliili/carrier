@@ -1,0 +1,459 @@
+"""The run runner (ledger: ``carrier.core``, ``carrier.signal``, ``carrier.ask_user``).
+
+Consumes task/steer signals for a project, drives the LangGraph agent, and
+handles the interrupt/question loop:
+
+- ``ToolGate`` (CONFIRM) / ``AskUser`` -> native ``interrupt()`` in the
+  graph -> the runner broadcasts the question to the run's originating
+  channel via :meth:`Channel.ask`, applies the answer (grant / denial), and
+  resumes with ``Command(resume=answer)`` — the run CONTINUES with the same
+  tool call now passing the gate.
+- ``request_allow`` answer "Yes"    -> registers a scoped grant in the
+  permission registry (ask-once-then-allow) and re-dispatches the blocked tool.
+- steer signals                     -> injected at super-step boundaries.
+- every run                         -> audited to the project StateStore.
+
+The runner also owns the notification fan-out used by the execution layer
+(mandatory post-hoc notification for unsandboxed exec).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from ..channels.base import Channel, ChannelRegistry
+from ..core import busmod
+from ..core.config import GlobalConfig, carrier_home
+from ..core.permissions import Mode, PermissionRegistry
+from ..core.signals import Signal, SignalKind
+from ..core.state import StateStore
+from ..exec.runner import ExecutionRunner
+from ..projects.manager import ProjectConfig, get as get_project
+from ..tools.base import ToolContext
+from .backend import LLMBackend
+from .graph import build_graph
+from .mcp_bridge import EvidenceBridge, RunnerMcp
+from langgraph.checkpoint.memory import MemorySaver
+
+
+@dataclass
+class RunResult:
+    session_id: str
+    final: str
+    tool_calls: int = 0
+    interrupts: int = 0
+    duration: float = 0.0
+    tokens: int = 0          # total LLM tokens used this run (prompt+completion)
+
+
+class AgentRunner:
+    def __init__(self, cfg: GlobalConfig, channels: ChannelRegistry,
+                 registry: Any, stores: dict[str, StateStore] | None = None) -> None:
+        self.cfg = cfg
+        self.channels = channels
+        self.registry = registry
+        self.stores = stores or {}
+        self.perm = PermissionRegistry()
+        self.runner_exec = ExecutionRunner(cfg, notify=self.notify_local)
+        self.workers = None  # WorkerSupervisor, set by the API app
+        self._running: dict[str, asyncio.Task] = {}
+        self._steers: dict[str, list[str]] = {}
+        # Per-run LLM backend (keyed by session_id) so the web layer can read
+        # the run's partial progress events + token usage even after a stop.
+        self._backends: dict[str, Any] = {}
+        # Per-session pause gate: an Event that is SET when the run may
+        # proceed and CLEARED while paused. The run blocks on it between
+        # agent steps and permission prompts so the user can pause/resume.
+        self._paused: dict[str, asyncio.Event] = {}
+        self._evidence: dict[str, RunnerMcp] = {}  # project_id -> bridge surface
+        # Checkpointer for the agent graph: required so native interrupt()
+        # can suspend the graph at a permission gate and resume with the
+        # user's answer (without it, Command(resume=...) has nothing to
+        # restore and the whole run aborts).
+        self._saver = MemorySaver()
+
+    # -- stores -----------------------------------------------------------------
+    def store(self, project_id: str) -> StateStore:
+        if project_id not in self.stores:
+            path = carrier_home() / "state" / project_id / "carrier.sqlite"
+            self.stores[project_id] = StateStore(path)
+        return self.stores[project_id]
+
+    # -- evidence MCP bridge --------------------------------------------------
+    def evidence_for(self, project: ProjectConfig) -> RunnerMcp:
+        """Per-project evidence-MCP surface (lazy-spawned stdio session)."""
+        if project.id not in self._evidence:
+            self._evidence[project.id] = RunnerMcp(
+                EvidenceBridge(project.workspace))
+        return self._evidence[project.id]
+
+    async def semantic_search(self, project_id: str, query: str,
+                              limit: int = 8) -> dict[str, Any]:
+        """Semantic search over the project's paper corpus (evidence MCP)."""
+        proj = get_project(project_id)
+        return await self.evidence_for(proj).semantic_search(project_id, query,
+                                                             limit=limit)
+
+    async def close_evidence(self) -> None:
+        """Shut down all MCP server sessions (called on app shutdown)."""
+        for r in self._evidence.values():
+            await r.bridge.close()
+        self._evidence.clear()
+
+    # -- notifications -------------------------------------------------------------
+    def notify_local(self, project_id: str, msg: dict) -> None:
+        """Mandatory notification for unsandboxed exec (ledger: carrier.exec)."""
+        self._enqueue_notification(project_id, {**msg, "at": time.time()})
+        st = self.stores.get(project_id)
+        if st is not None:
+            st.log_action(project_id, None, "notification", msg)
+
+    def _enqueue_notification(self, project_id: str, msg: dict) -> None:
+        # Fan out to configured channels (best-effort, async-safe).
+        loop = _running_loop()
+        if loop is None:
+            return
+        asyncio.ensure_future(self._send_notification(project_id, msg), loop=loop)
+
+    async def _send_notification(self, project_id: str, msg: dict) -> None:
+        text = self._format_notification(project_id, msg)
+        for ch_name in self.cfg.notify_channels:
+            ch = self.channels._channels.get(ch_name)
+            if ch is not None:
+                try:
+                    await ch.send(text)
+                except Exception:
+                    pass
+
+    def _format_notification(self, project_id: str, msg: dict) -> str:
+        mtype = msg.get("type", "message")
+        if mtype == "exec_local":
+            return (f"⚠️ [{project_id}] unsandboxed exec: {msg.get('command')} "
+                    f"exit={msg.get('exit_code')} ({msg.get('duration')}s)")
+        if mtype == "message":
+            return f"[{project_id}] {msg.get('text')}"
+        return f"[{project_id}] {json.dumps(msg)[:200]}"
+
+    def notify_message(self, project_id: str, msg: dict) -> None:
+        self._enqueue_notification(project_id, msg)
+
+    # -- running ---------------------------------------------------------------------
+    async def start_task(self, project: ProjectConfig, text: str,
+                         mode: Mode = Mode.DIRECTED, channel: str = "console",
+                         session_id: str | None = None,
+                         history: list[dict[str, str]] | None = None,
+                         on_progress: Callable[[str, Any], None] | None = None) -> str:
+        session_id = session_id or f"sess-{uuid.uuid4().hex[:10]}"
+        task = asyncio.create_task(
+            self._run(project, text, mode, channel, session_id,
+                      history=history, on_progress=on_progress),
+            name=f"run-{session_id}")
+        self._running[session_id] = task
+        return session_id
+
+    async def result(self, session_id: str) -> RunResult:
+        """Await a running session's :class:`RunResult` (for one-shot CLI use)."""
+        task = self._running.get(session_id)
+        if task is None:
+            raise KeyError(f"no running session {session_id}")
+        return await task
+
+    def run_snapshot(self, session_id: str) -> dict[str, Any]:
+        """A partial snapshot of a run's progress events + token usage.
+
+        Available while the run is in flight AND after it is stopped (the
+        events were recorded as they happened, on the runner side). The web
+        layer uses this to persist a *partial* transcript (the model's prose +
+        tool steps) when a run is stopped — so a reload after a stop still
+        shows the work that was done, not a blank thread.
+        """
+        snap = self._backends.get(session_id) or {}
+        events = list(snap.get("events") or [])
+        backend = snap.get("backend")
+        tokens = int(getattr(backend, "total_usage", 0) or 0) if backend else 0
+        return {"session_id": session_id, "events": events, "tokens": tokens}
+
+    def steer(self, session_id: str, text: str) -> None:
+        """Queue a steer for a running session (applied at next super-step boundary)."""
+        self._steers.setdefault(session_id, []).append(text)
+
+    def _pop_steer(self, session_id: str) -> str:
+        q = self._steers.get(session_id)
+        if q:
+            return q.pop(0)
+        return ""
+
+    # -- pause / resume / stop -------------------------------------------------
+    def _gate(self, session_id: str) -> asyncio.Event:
+        """The per-session pause gate (created lazily; SET == may proceed)."""
+        ev = self._paused.get(session_id)
+        if ev is None:
+            ev = asyncio.Event()
+            ev.set()
+            self._paused[session_id] = ev
+        return ev
+
+    async def pause_gate(self, session_id: str) -> None:
+        """Block (at a step boundary) while the session is paused.
+
+        Called by the graph before every agent step and before every tool
+        batch. Resuming re-sets the event, which unblocks this immediately.
+        """
+        await self._gate(session_id).wait()
+
+    def pause(self, session_id: str) -> bool:
+        """Pause a running session at the next step boundary. True if it existed."""
+        if session_id not in self._running:
+            return False
+        self._gate(session_id).clear()
+        return True
+
+    def resume(self, session_id: str) -> bool:
+        """Resume a paused session (unblocks the pause gate)."""
+        if session_id not in self._running:
+            return False
+        self._gate(session_id).set()
+        return True
+
+    def stop(self, session_id: str) -> bool:
+        """Stop a running session immediately (cancels the run task)."""
+        task = self._running.get(session_id)
+        if task is None:
+            return False
+        task.cancel()
+        # unblock any paused wait so the cancellation can propagate
+        ev = self._paused.get(session_id)
+        if ev is not None:
+            ev.set()
+        return True
+
+    @property
+    def is_paused(self) -> "dict[str, bool]":
+        """{session_id: paused?} — for the UI to show the pause state."""
+        return {sid: not ev.is_set()
+                for sid, ev in self._paused.items()
+                if sid in self._running}
+
+    async def _run(self, project: ProjectConfig, text: str, mode: Mode,
+                   channel: str, session_id: str,
+                   history: list[dict[str, str]] | None = None,
+                   on_progress: Callable[[str, Any], None] | None = None) -> RunResult:
+        t0 = time.time()
+        store = self.store(project.id)
+        # Track the run's progress events for partial-transcript persistence on
+        # stop (see webapp._watch). The graph appends each event here.
+        run_events: list[dict] = []
+        self._backends[session_id] = {"events": run_events, "backend": None}
+        tool_ctx = ToolContext(
+            project=project, mode=mode, session_id=session_id, channel=channel,
+            registry=self.perm, store=store, runner=self.runner_exec,
+            workers=getattr(self, "workers", None),
+            evidence=self.evidence_for(project) if project.evidence_mcp else None,
+        )
+        backend = LLMBackend.resolve(project.model or self._default_model(),
+                                     project.device_id)
+        _snap = self._backends.get(session_id)
+        if _snap is not None:
+            _snap["backend"] = backend
+        ctx = {"backend": backend, "registry": self.registry,
+               "tool_ctx": tool_ctx, "on_progress": on_progress,
+               "run_events": run_events,
+               "steer_provider": lambda: self._pop_steer(session_id),
+               "channels": self.channels, "checkpointer": self._saver,
+               "pause_gate": lambda: self.pause_gate(session_id)}
+        graph = build_graph(ctx)
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": self._system_prompt(project)}
+        ]
+        for turn in (history or []):
+            role = turn.get("role", "user")
+            content = turn.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": text})
+        state: dict[str, Any] = {
+            "messages": messages,
+            "project_id": project.id, "project_dir": project.workspace,
+            "mode": mode.value, "channel": channel, "session_id": session_id,
+            "steer": "", "allow_override": "",
+        }
+        config = {"configurable": {"thread_id": session_id}}
+        tool_calls = 0
+        interrupts = 0
+
+        # Run the graph. Native interrupt() (langgraph.types) suspends the
+        # graph at a permission gate; the state returned then carries
+        # ``__interrupt__: [Interrupt(value=question, id, ...)]``. Loop:
+        # broadcast the question to the channel, apply the answer (grant or
+        # deny), and resume with Command(resume=answer). The graph continues
+        # from exactly the interrupt point — re-dispatching the same tool call,
+        # which now passes the gate (grant) or is reported as declined (deny).
+        from langgraph.types import Command
+        result_state = await graph.ainvoke(state, config)
+        while isinstance(result_state, dict) and result_state.get("__interrupt__"):
+            intrs = result_state["__interrupt__"]
+            question = intrs[0].value if intrs else {}
+            ch = self.channels._channels.get(channel)
+            qid = uuid.uuid4().hex[:10]
+            answer = await ch.ask(question, qid) if ch is not None else "Yes"
+            interrupts += 1
+            self._apply_answer(question, str(answer), config)
+            result_state = await graph.ainvoke(Command(resume=answer), config)
+
+        msgs = (result_state or {}).get("messages", []) if isinstance(result_state, dict) else []
+
+        def _content(m):
+            if isinstance(m, dict):
+                return m.get("content") or ""
+            return getattr(m, "content", "") or ""
+
+        def _tc(m):
+            if isinstance(m, dict):
+                return m.get("tool_calls") or []
+            return getattr(m, "tool_calls", None) or []
+
+        final = _content(msgs[-1]) if msgs else ""
+        for m in msgs:
+            n = len(_tc(m))
+            if n:
+                tool_calls += n
+        tokens = int(getattr(backend, "total_usage", 0) or 0)
+        store.log_action(project.id, session_id, "run", {
+            "mode": mode.value, "channel": channel, "tool_calls": tool_calls,
+            "interrupts": interrupts, "duration": round(time.time() - t0, 3),
+            "tokens": tokens})
+        return RunResult(session_id, final, tool_calls, interrupts,
+                         round(time.time() - t0, 3), tokens)
+
+    def _apply_answer(self, question: Any, answer: str, config: dict) -> None:
+        """Register a grant when the user grants permission.
+
+        ``question`` is the dict the graph interrupted with (``scope`` /
+        ``target`` / ``risk``). Accepts either a plain dict or an
+        :class:`AskUser` exception (both carry a ``.question`` dict).
+
+        - a ``scope`` is present: a "yes"/"always" registers a
+          persistent scoped grant (ask-once-then-allow).
+        - a permission gate (question has ``target``): only the
+          "Always allow this scope" option registers a persistent grant; a
+          plain "yes" allows just this one call.
+        """
+        q = getattr(question, "question", None)
+        if not isinstance(q, dict):
+            q = question if isinstance(question, dict) else {}
+        low = str(answer).lower()
+        thread = (config.get("configurable") or {}).get("thread_id")
+        from ..core.permissions import Risk
+
+        def _grant(scope: str, risk_val: str) -> None:
+            try:
+                risk = Risk(risk_val)
+            except ValueError:
+                risk = Risk.WRITE
+            self.perm.add_grant(scope, risk, run_id=thread)
+
+        # grantable scope? (sandbox profile or local-exec)
+        scope = q.get("scope") or (q.get("target")
+                                  if q.get("risk") in ("exec", "exec_local")
+                                  else None)
+        if scope:
+            if low.startswith(("yes", "y")) or "always" in low:
+                _grant(scope, q.get("risk", "exec"))
+                # (grants are persisted by PermissionRegistry._persist)
+            elif low.startswith(("no", "n", "refuse", "block")):
+                self.perm.deny(scope)   # session denial; stop re-prompt loops
+        # (a plain "yes" for a target-without-scope allows just this one call)
+
+    def _default_model(self) -> str:
+        import os
+        return os.environ.get("CARRIER_LLM_MODEL", "") or getattr(
+            self.cfg, "default_model", "") or ""
+
+    @staticmethod
+    def _system_prompt(project: ProjectConfig) -> str:
+        return (
+            "You are carrier, an autonomous software agent operating on the "
+            f"project '{project.name}'.\n"
+            f"PROJECT HOME: {project.workspace}\n"
+            "Rules of operation:\n"
+            "- ALWAYS work in the project home. Relative paths in tool calls and "
+            "commands are resolved against it — never assume your own current "
+            "working directory, and anchor absolute paths under the project home "
+            "when the user refers to files vaguely ('that config', 'the tests').\n"
+            "- If you are unsure WHERE something is, search from the project home "
+            "(glob/grep/list_dir) before asking the user.\n"
+            f"- Mode: {project.mode_default}. Writes are free inside the project "
+            "home; operations outside the declared surface require request_allow "
+            "first; network calls to hosts outside the project's API allowlist "
+            "require a grant (request_allow with risk=net, scope=<host>) or an "
+            "inline user approval.\n"
+            "- Commands run with the project home as the working directory and "
+            "CARRIER_PROJECT_HOME set to it; you may use $CARRIER_PROJECT_HOME "
+            "in shell commands.\n"
+            "- CAPABILITIES: sandboxed runs are scoped by a profile — "
+            "compute (default: no network, read-only workspace), web (egress "
+            "only), web_scratch (web + an isolated read-write scratch dir), "
+            "build (read-write workspace + package index + scratch), device "
+            "(hardware). execution=local is an UNSANDBOXED host run.\n"
+            "- DECLARE NEEDS UP FRONT: before a task, list every extra "
+            "capability you will need (web, build, web_scratch, device, "
+            "local-exec) and call declare_needs ONCE with all of them. Anything "
+            "not already granted will prompt the user to allow or block it now, "
+            "so work is not interrupted mid-run.\n"
+            "- If an unavoidable extra need arises mid-run, simply use the tool "
+            "— the permission gate will pause and prompt the user, and wait for "
+            "their signal (allow or block). Do not retry a scope the user "
+            "blocked.\n"
+            "- SCRATCH: the scratch dir (when a profile provides one) is shared "
+            "and readable by every agent, and is created collision-safe under "
+            "$CARRIER_SCRATCH. Write intermediate results there and read them "
+            "back with read_file/glob; it is ephemeral, so copy anything that "
+            "must persist into the project home.\n"
+            "- DEEP WEB WALK (dww_*): for tasks that need to browse a website "
+            "beyond a single fetch — click through pages, wait for async content, "
+            "collect data across many pages — use the dww_* tools. The walk is "
+            "long-lived: it keeps running in a background worker even while you "
+            "are offloaded to other tasks, so you can start a walk, set a "
+            "dww_watch (wait for a selector/text/JS/response) or dww_schedule "
+            "(reload / goto on interval or exponential backoff), and then "
+            "dww_status to poll it later. The walk is yours to steer: dww_go to "
+            "navigate, dww_capture to extract data, dww_js to run JS, dww_net "
+            "to read the network log, dww_navigations to detect page changes, "
+            "dww_screenshot for visual verification, dww_exit to close it when "
+            "done. A walk is only offload-eligible after it has been idle for "
+            "a while (it is NOT eligible while it is actively walking, waiting "
+            "on a watch, or mid-schedule) — that way you never offload a walk "
+            "that is about to fire.\n"
+            "- OFFLOAD: carrier may offload you to a device running other "
+            "tasks while a dww walk runs in the background. When you are "
+            "resumed, the walk is exactly where you left it — re-check "
+            "dww_status to see what happened while you were away (e.g. the "
+            "watch fired, a schedule advanced, the page navigated).\n"
+            "- FAST CRAWL: to collect MANY pages at once, prefer fetch_batch "
+            "(parallel fetch + save each to a file you then read_file) over "
+            "one dww_open/dww_capture per article. Use dww_* only when you "
+            "must click through, wait for async content, or drive a live "
+            "page.\n"
+            "- RUN CODE: exec_code runs a Python (or Node.js) program directly "
+            "(code is piped to the interpreter — no shell quoting). Great for "
+            "batch/data work. The sandbox has python3 but NOT node, so use "
+            "execution=local for nodejs.\n"
+            "- TOOL CALLS: make at most ONE tool call per turn. Issue the single "
+            "most useful call now, observe its result, then issue the next. Do "
+            "not batch several tool calls into one turn — they are executed one "
+            "by one in sequence.\n"
+            "Use the provided tools. When unsure or when a risky action is needed, "
+            "call ask_user. Keep replies concise."
+        )
+
+
+def _running_loop():
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None

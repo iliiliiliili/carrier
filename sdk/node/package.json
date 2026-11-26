@@ -1,0 +1,9 @@
+{
+  "name": "carrier-report",
+  "version": "0.1.0",
+  "description": "Tiny SDK to report events to the carrier REST API.",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "engines": { "node": ">=18" }
+}

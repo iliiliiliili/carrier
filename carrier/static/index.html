@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>carrier</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="local-badge" title="carrier">
+        <span class="local-dot"></span>
+        <span class="local-name">carrier</span>
+      </span>
+      <span class="top-sep" aria-hidden="true"></span>
+      <label class="sel">
+        <select id="project" title="Switch project" aria-label="project"></select>
+      </label>
+      <button id="new-chat" class="ghost" title="Start a new chat">＋</button>
+      <button id="settings" class="ghost" title="Settings — projects, git, devices, tokens, doctor, service">⚙</button>
+    </div>
+    <div class="topbar-actions">
+      <span class="conn" id="conn" title="SSE connection">offline</span>
+      <button id="panel-toggle" class="ghost" title="Toggle activity panel">▤</button>
+    </div>
+  </header>
+
+  <div class="layout" id="layout">
+    <!-- ── sidebar: chats ─────────────────────────────────────────────── -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span>Chats</span>
+        <button id="refresh-chats" class="ghost" title="Refresh chat list">⟳</button>
+      </div>
+      <ul id="chats" class="chat-list"></ul>
+    </aside>
+
+    <!-- ── main: thread + progress + composer ─────────────────────────── -->
+    <main class="main">
+      <section id="thread" class="thread" aria-live="polite"></section>
+
+      <section id="progress" class="progress" hidden>
+        <div class="progress-head">
+          <span class="spinner" id="progress-spinner"></span>
+          <span id="progress-title">working…</span>
+          <span class="progress-count" id="progress-count"></span>
+          <span class="progress-controls">
+            <button id="continue-run" class="pill" type="button" title="Nudge the run to continue">Continue</button>
+            <button id="pause-run" class="ghost" type="button" title="Pause at the next step">⏸ pause</button>
+            <button id="resume-run" class="ghost" type="button" title="Resume the paused run" hidden>▶ resume</button>
+            <button id="cancel-run" class="ghost cancel" type="button" title="Stop the run">⏹ stop</button>
+          </span>
+          <span id="progress-toggle" class="progress-toggle" title="Expand / collapse steps" aria-expanded="true">▾</span>
+        </div>
+      </section>
+
+      <form id="composer" class="composer">
+        <div class="composer-inputs">
+          <input id="composer-steer" class="steer-input" type="text"
+                 placeholder="Steer the running session… (optional)" hidden />
+          <textarea id="composer-input" rows="1"
+                    placeholder="Describe what to build"></textarea>
+        </div>
+        <div class="composer-foot">
+          <span class="model-line" title="Model in use">
+            <span class="model-dot"></span>
+            <span class="model-name" id="model-name">qwen3.8:27b</span>
+          </span>
+          <span class="caps" id="caps" title="Capability groups — hover for details"></span>
+          <span class="model-tokens" id="model-tokens" hidden></span>
+          <button type="submit" id="composer-send" title="Send">Send</button>
+        </div>
+      </form>
+    </main>
+
+    <!-- ── right rail: live activity + questions (hidden by default) ──── -->
+    <aside class="rail" id="rail">
+      <section class="panel">
+        <div class="panel-head">
+          <span>Activity</span>
+          <button id="activity-clear" class="ghost" title="Clear feed">✕</button>
+        </div>
+        <div id="activity-box" class="activity">
+          <ol id="activity" class="activity-list"><li class="empty">idle</li></ol>
+        </div>
+      </section>
+      <section class="panel" id="questions-panel" hidden>
+        <div class="panel-head"><span>Question</span></div>
+        <div id="question-body" class="question"></div>
+        <div id="question-actions" class="question-actions"></div>
+      </section>
+    </aside>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <!-- ── settings modal ─────────────────────────────────────────────── -->
+  <div id="modal" class="modal-backdrop" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <strong>Settings</strong>
+        <span class="modal-tabs" id="modal-tabs">
+          <button data-tab="projects" class="on">Projects</button>
+          <button data-tab="git">Git</button>
+          <button data-tab="devices">Devices</button>
+          <button data-tab="tokens">Tokens</button>
+          <button data-tab="doctor">Doctor</button>
+          <button data-tab="service">Service</button>
+        </span>
+        <button id="modal-close" class="ghost">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
