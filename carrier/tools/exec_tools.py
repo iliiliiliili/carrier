@@ -19,6 +19,76 @@ def _runner(ctx: ToolContext) -> ExecutionRunner:
     return ctx.runner
 
 
+async def bg_run(args: dict, ctx: ToolContext) -> ToolResult:
+    """Launch a LONG-RUNNING command in the background and return IMMEDIATELY.
+
+    The command keeps running while you do other work; when it exits you get
+    a signal (a [background command … finished] note on your next step). Use
+    bg_status to poll and bg_output to read the result. Use for builds, test
+    suites, installs, training, downloads, servers you want to smoke-test —
+    anything expected to take longer than ~30s.
+    """
+    r = _runner(ctx)
+    profile = args.get("profile", "compute")
+    res = await r.start_bg(
+        project=ctx.project, command=args["command"],
+        execution=args.get("execution", "sandbox"), profile=profile,
+        env_name=args.get("env"), cwd=args.get("cwd"),
+        session_id=ctx.session_id, label=args.get("label"))
+    return ToolResult.success({
+        "background_id": res.bid,
+        "command": res.command,
+        "state": res.state,
+        "note": ("started — you will get a signal when it finishes. "
+                 "Keep working; check with bg_status / read with bg_output. "
+                 "Kill early with bg_kill if it is no longer needed."),
+        "scratch": res.scratch,
+    })
+
+
+async def bg_status(args: dict, ctx: ToolContext) -> ToolResult:
+    r = _runner(ctx)
+    bid = args.get("terminal_id")
+    if not bid:   # no id → list all of this session's background commands
+        return ToolResult.success({"tasks": r.bg_list(session_id=ctx.session_id)})
+    d = r.bg_get(bid)
+    if d is None:
+        return ToolResult.failure(f"no background command {bid!r} — "
+                                  "list all with bg_status (no terminal_id)")
+    return ToolResult.success(d)
+
+
+async def bg_output(args: dict, ctx: ToolContext) -> ToolResult:
+    r = _runner(ctx)
+    bid = args["terminal_id"]
+    d = r.bg_get(bid, include_output=True)
+    if d is None:
+        return ToolResult.failure(f"no background command {bid!r}")
+    return ToolResult.success(d)
+
+
+async def bg_kill(args: dict, ctx: ToolContext) -> ToolResult:
+    r = _runner(ctx)
+    killed = r.bg_kill(args["terminal_id"])
+    if not killed:
+        # maybe already finished (state != running) — report its state
+        d = r.bg_get(args["terminal_id"])
+        if d:
+            return ToolResult.success({"killed": False, **d,
+                                       "note": "not running (already finished?)"})
+        return ToolResult.failure(f"no background command {args['terminal_id']!r}")
+    return ToolResult.success({"killed": True, "background_id": args["terminal_id"]})
+
+
+async def bg_list(args: dict, ctx: ToolContext) -> ToolResult:
+    r = _runner(ctx)
+    tasks = r.bg_list(session_id=ctx.session_id)
+    if not tasks:
+        return ToolResult.success({"tasks": [],
+                                   "note": "no background commands in this session"})
+    return ToolResult.success({"tasks": tasks})
+
+
 async def run(args: dict, ctx: ToolContext) -> ToolResult:
     r = _runner(ctx)
     profile = args.get("profile", "compute")
@@ -101,6 +171,10 @@ async def exec_code(args: dict, ctx: ToolContext) -> ToolResult:
         project_id=ctx.project.id, session_id=ctx.session_id, store=ctx.store)
     out = {
         "language": lang, "execution": execution,
+        # Echo the source so the UI can render it (syntax-highlighted,
+        # expandable) inside the tool step — args are truncated for replay,
+        # the result is the reliable copy.
+        "code": code,
         "exit_code": res.exit_code,
         "stdout": res.stdout[-20000:], "stderr": res.stderr[-20000:],
         "timed_out": res.timed_out, "duration": res.duration, "profile": res.profile,
@@ -131,6 +205,46 @@ def tools() -> list[Tool]:
                  "stdin": {"type": "string"}},
               "required": ["command"]},
              run, Risk.EXEC),
+        Tool("bg_run",
+             "Launch a LONG-RUNNING command in the BACKGROUND and return "
+             "immediately. You keep working; when the command finishes you get "
+             "a signal on your next step (\"[background command … finished]\") "
+             "and can read the result with bg_output. Use for anything expected "
+             "to take >30s: builds, full test suites, installs, downloads. "
+             "Short/interactive commands should use `run` instead.",
+             {"type": "object", "properties": {
+                 "command": {"type": "string"},
+                 "label": {"type": "string",
+                           "description": "short human name for the task (shown in signals)"},
+                 "execution": {"type": "string", "enum": ["sandbox", "local"]},
+                 "profile": {"type": "string",
+                             "enum": ["compute", "web", "web_scratch", "build", "device"]},
+                 "env": {"type": "string"},
+                 "cwd": {"type": "string"}},
+              "required": ["command"]},
+             bg_run, Risk.EXEC),
+        Tool("bg_status",
+             "Check a background command's state (running/done, exit code, "
+             "elapsed). Call with no terminal_id to list all of this "
+             "session's background commands.",
+             {"type": "object", "properties": {
+                 "terminal_id": {"type": "string",
+                                 "description": "background_id from bg_run (omit to list all)"}},
+              "required": []},
+             bg_status, Risk.READ),
+        Tool("bg_output",
+             "Read a background command's stdout/stderr (+ exit code, scratch "
+             "dir). Safe to call while it is still running (returns partial "
+             "output).",
+             {"type": "object", "properties": {
+                 "terminal_id": {"type": "string"}},
+              "required": ["terminal_id"]},
+             bg_output, Risk.READ),
+        Tool("bg_kill", "Kill a running background command.",
+             {"type": "object", "properties": {
+                 "terminal_id": {"type": "string"}},
+              "required": ["terminal_id"]},
+             bg_kill, Risk.EXEC),
         Tool("terminal_start", "Start a persistent background terminal (hardware REPLs, interactive CLIs).",
              {"type": "object", "properties": {
                  "command": {"type": "string"},

@@ -97,6 +97,7 @@ class ProjectIn(BaseModel):
 
 class ProjectPatchIn(BaseModel):
     allow_sandbox_exec: bool | None = None
+    evidence_mcp: bool | None = None
 
 
 class AcceptIn(BaseModel):
@@ -267,11 +268,13 @@ def create_web_app() -> FastAPI:
 
     @app.patch("/api/projects/{project_id}")
     async def patch_project(project_id: str, body: ProjectPatchIn):
-        """Toggle per-project settings (currently: allow_sandbox_exec)."""
+        """Toggle per-project settings (allow_sandbox_exec, evidence_mcp)."""
         from .projects.manager import all_projects, register
         p = _require(project_id)
         if body.allow_sandbox_exec is not None:
             p.allow_sandbox_exec = bool(body.allow_sandbox_exec)
+        if body.evidence_mcp is not None:
+            p.evidence_mcp = bool(body.evidence_mcp)
         register(p)  # persist to projects.yaml
         return p.to_dict()
 
@@ -356,29 +359,44 @@ def create_web_app() -> FastAPI:
         from .projects.accept import GitAccept
         return GitAccept(_require(project_id).workspace, project_id)
 
+    # Every git endpoint runs the (blocking, subprocess-based) GitAccept
+    # methods in a WORKER THREAD via asyncio.to_thread. Previously these ran
+    # synchronously on the event loop, so a slow/hung `git add -A` froze the
+    # ENTIRE server (healthz, SSE, all requests). to_thread keeps the loop free.
+    async def _git_op(fn, *a, **kw):
+        try:
+            return await asyncio.to_thread(fn, *a, **kw)
+        except RuntimeError as e:
+            # git subprocess hit its timeout (or a hung git we can't kill)
+            raise HTTPException(504, str(e))
+
     @app.get("/api/projects/{project_id}/pending")
     async def pending(project_id: str):
-        return [c.__dict__ for c in _git(project_id).pending()]
+        return await _git_op(_git(project_id).pending)
+
+    @app.get("/api/projects/{project_id}/pending/{path:path}")
+    async def pending_diff(project_id: str, path: str):
+        return {"path": path, "diff": await _git_op(_git(project_id).diff_file, path)}
 
     @app.post("/api/projects/{project_id}/accept")
     async def accept(project_id: str, body: AcceptIn | None = None):
         msg = (body.message if body else "carrier: accept changes")
-        sha = _git(project_id).accept(msg)
+        sha = await _git_op(_git(project_id).accept, msg)
         return {"accepted": bool(sha), "sha": sha or None}
 
     @app.post("/api/projects/{project_id}/reject")
     async def reject(project_id: str):
-        _git(project_id).reject()
+        await _git_op(_git(project_id).reject)
         return {"rejected": True}
 
     @app.post("/api/projects/{project_id}/undo")
     async def undo(project_id: str):
-        sha = _git(project_id).undo_last_accept()
+        sha = await _git_op(_git(project_id).undo_last_accept)
         return {"undone": bool(sha), "sha": sha or None}
 
     @app.get("/api/projects/{project_id}/history")
     async def history(project_id: str, limit: int = 20):
-        return [c.__dict__ for c in _git(project_id).history(limit)]
+        return await _git_op(_git(project_id).history, limit)
 
     # ── devices (carrier device register / doctor) ───────────────────────────
     @app.get("/api/devices")
@@ -512,10 +530,16 @@ def create_web_app() -> FastAPI:
         def on_progress(kind: str, **kw: Any) -> None:
             evt = {"kind": kind, "project_id": proj.id,
                    "chat_id": chat_id, "t": time.time(), **kw}
-            run_id = _sid_box.get("sid") or f"_pending-{project_id}"
-            _progress.setdefault(run_id, []).append(evt)
-            if len(_progress[run_id]) > 500:
-                del _progress[run_id][:50]
+            # Streaming deltas (thinking_delta/text_delta) are LIVE-ONLY:
+            # broadcast to the connected browser but NOT buffered for replay —
+            # they would flood the 500-event replay buffer. The turn's final
+            # full events (`thinking`, `assistant_text`) are always buffered,
+            # so a reload restores the complete text.
+            if kind not in ("thinking_delta", "text_delta"):
+                run_id = _sid_box.get("sid") or f"_pending-{project_id}"
+                _progress.setdefault(run_id, []).append(evt)
+                if len(_progress[run_id]) > 500:
+                    del _progress[run_id][:50]
             hub.broadcast("progress", evt)
 
         sid = await runner.start_task(proj, body.text, mode, "web",

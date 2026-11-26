@@ -13,9 +13,17 @@ from ..core.permissions import Risk
 from .base import Tool, ToolContext, ToolResult
 
 
+# A git op this long is hung (e.g. `git add -A` on a huge/wedged repo).
+_GIT_TIMEOUT = 300  # seconds
+
+
 def _git(ctx: ToolContext, *args: str, check: bool = True) -> str:
-    r = subprocess.run(["git", "-C", ctx.project.workspace, *args],
-                       capture_output=True, text=True, check=check)
+    try:
+        r = subprocess.run(["git", "-C", ctx.project.workspace, *args],
+                           capture_output=True, text=True, check=check,
+                           timeout=_GIT_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git {' '.join(args)} timed out after {_GIT_TIMEOUT}s") from e
     if r.returncode != 0 and check:
         raise RuntimeError(r.stderr.strip() or r.stdout.strip())
     return r.stdout

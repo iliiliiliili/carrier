@@ -8,6 +8,7 @@ one client. A per-backend escape hook is available for native extras
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 from typing import Any
@@ -113,6 +114,52 @@ class LLMBackend:
         raise BackendError(
             f"LLM request failed after {attempts} attempts ({self.base_url}): {last}") from last
 
+    async def _post_async(self, body: dict[str, Any], attempts: int = 10) -> dict:
+        """Async twin of :meth:`_post` (httpx.AsyncClient, asyncio.sleep).
+
+        CRITICAL for the web server: calling the sync ``_post`` from the async
+        event loop (as ``agent_node`` does) blocks the WHOLE loop — SSE
+        heartbeats, reloads, and other projects' runs all freeze for the
+duration of the LLM call (longest after big tool outputs like exec_code
+results). The async path yields to the loop while waiting.
+        """
+        import asyncio, os
+        dbg = os.environ.get("CARRIER_DEBUG")
+        last: Exception | None = None
+        for i in range(attempts):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    r = await client.post(self.base_url + "/chat/completions",
+                                          headers=self._headers(), json=body)
+                    if r.status_code >= 500:
+                        if dbg:
+                            print(f"[carrier.debug] attempt {i+1} -> {r.status_code} "
+                                  f"body={r.text[:300]!r}", file=sys.stderr)
+                        raise BackendError(f"LLM server {r.status_code}")
+                    if r.status_code >= 400:
+                        raise BackendError(
+                            f"LLM client error {r.status_code}: {r.text[:200]}")
+                    return r.json()
+            except httpx.HTTPError as e:
+                last = e
+            except BackendError as e:
+                last = e
+                if "client error" in str(last):
+                    raise
+            if i < attempts - 1:
+                await asyncio.sleep(min(15.0, 1.5 * (2 ** i)))
+        raise BackendError(
+            f"LLM request failed after {attempts} attempts ({self.base_url}): {last}") from last
+
+    def _account_usage(self, data: dict[str, Any]) -> None:
+        # Token usage (OpenAI/Ollama-compatible ``usage`` block). Some backends
+        # omit it; treat as 0. ``total_tokens`` covers prompt + completion.
+        usage = (data or {}).get("usage") or {}
+        self.last_usage = int(usage.get("total_tokens")
+                              or (int(usage.get("prompt_tokens", 0))
+                                  + int(usage.get("completion_tokens", 0))) or 0)
+        self.total_usage += self.last_usage
+
     def chat(self, messages: list[dict[str, Any]], tools: list[dict] | None = None,
              temperature: float = 0.2, max_tokens: int | None = None) -> dict[str, Any]:
         """One non-streaming chat completion; returns the assistant message dict."""
@@ -131,13 +178,165 @@ class LLMBackend:
             msg = data["choices"][0]["message"]
         except (KeyError, IndexError) as e:
             raise BackendError(f"unexpected LLM response: {json.dumps(data)[:400]}") from e
-        # Token usage (OpenAI/Ollama-compatible ``usage`` block). Some backends
-        # omit it; treat as 0. ``total_tokens`` covers prompt + completion.
-        usage = (data or {}).get("usage") or {}
-        self.last_usage = int(usage.get("total_tokens")
-                              or (int(usage.get("prompt_tokens", 0))
-                                  + int(usage.get("completion_tokens", 0))) or 0)
-        self.total_usage += self.last_usage
+        self._account_usage(data)
+        return msg
+
+    async def chat_async(self, messages: list[dict[str, Any]],
+                        tools: list[dict] | None = None,
+                        temperature: float = 0.2,
+                        max_tokens: int | None = None) -> dict[str, Any]:
+        """Async :meth:`chat` — yields the event loop while waiting on the LLM.
+
+        Same wire format and return shape as ``chat``; use from the agent
+        graph so a slow model does not freeze the web server.
+        """
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        data = await self._post_async(body)
+        try:
+            msg = data["choices"][0]["message"]
+        except (KeyError, IndexError) as e:
+            raise BackendError(f"unexpected LLM response: {json.dumps(data)[:400]}") from e
+        self._account_usage(data)
+        return msg
+
+    async def chat_stream(self, messages: list[dict[str, Any]],
+                          tools: list[dict] | None = None,
+                          temperature: float = 0.2,
+                          max_tokens: int | None = None,
+                          on_delta: Any | None = None,
+                          attempts: int = 3) -> dict[str, Any]:
+        """Streaming chat completion.
+
+        Calls ``on_delta(msg: dict, usage: dict | None)`` for every delta as
+        it arrives (reasoning + content + tool_calls), then returns the
+        aggregated assistant message — same shape as :meth:`chat_async` — so
+        the UI can render the model's thinking/text LIVE instead of a static
+        \"thinking…\" line until the whole response lands.
+
+        Falls back to the non-streaming :meth:`chat_async` if the server
+        rejects the stream request (e.g. 400 on some OpenAI-compat servers).
+        """
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if max_tokens:
+            body["max_tokens"] = max_tokens
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        import asyncio
+        last: Exception | None = None
+        for i in range(attempts):
+            try:
+                return await self._stream_once(body, on_delta)
+            except BackendError as e:
+                if "client error" in str(e):
+                    # 4xx: streaming not supported by this server → fall back
+                    # to the non-streaming call (on_delta just won't fire).
+                    return await self.chat_async(messages, tools=tools,
+                                                 temperature=temperature,
+                                                 max_tokens=max_tokens)
+                last = e
+            except httpx.HTTPError as e:
+                last = e
+            if i < attempts - 1:
+                await asyncio.sleep(min(15.0, 1.5 * (2 ** i)))
+        raise BackendError(
+            f"LLM stream failed after {attempts} attempts ({self.base_url}): {last}") from last
+
+    async def _stream_once(self, body: dict[str, Any], on_delta: Any | None) -> dict[str, Any]:
+        """One streaming attempt; yields the event loop while waiting."""
+        content: list[str] = []
+        reasoning: list[str] = []
+        tool_calls: list[dict] = []
+        usage = None
+        got_any = False
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with client.stream(
+                    "POST", self.base_url + "/chat/completions",
+                    headers=self._headers(), json=body) as r:
+                if r.status_code >= 500:
+                    await r.aread()
+                    raise BackendError(f"LLM server {r.status_code}")
+                if r.status_code >= 400:
+                    await r.aread()
+                    raise BackendError(
+                        f"LLM client error {r.status_code}: {(await r.aread()).decode()[:200]}")
+                async for line in r.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(payload)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("usage"):   # some servers send it in the last chunk
+                        usage = obj["usage"]
+                    try:
+                        delta = obj["choices"][0].get("delta") or {}
+                    except (KeyError, IndexError):
+                        continue
+                    d_reason = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    d_content = delta.get("content") or ""
+                    d_tools = delta.get("tool_calls")
+                    if not d_reason and not d_content and not d_tools:
+                        continue
+                    got_any = True
+                    if d_reason:
+                        reasoning.append(d_reason)
+                    if d_content:
+                        content.append(d_content)
+                    for tc in (d_tools or []):
+                        idx = tc.get("index", 0)
+                        while len(tool_calls) <= idx:
+                            tool_calls.append({"id": f"call_{idx}", "name": "", "args": ""})
+                        cur = tool_calls[idx]
+                        if tc.get("id"): cur["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"): cur["name"] += fn["name"]
+                        if fn.get("arguments"): cur["args"] += fn["arguments"]
+                    if on_delta is not None:
+                        cb = on_delta({"content": d_content,
+                                       "reasoning": d_reason,
+                                       "tool_calls": [tc] if d_tools else []},
+                                      usage)
+                        if inspect.isawaitable(cb):
+                            await cb
+        # normalize tool-call args (deltas are JSON fragments)
+        norm_tools = []
+        for tc in tool_calls:
+            if not tc.get("name"):
+                continue
+            args = tc.get("args") or "{}"
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                pass
+            norm_tools.append({"id": tc["id"], "name": tc["name"], "args": args})
+        if not got_any:
+            raise BackendError("LLM stream returned no content")
+        if usage:
+            self._account_usage({"usage": usage})
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
+        if reasoning:
+            msg["reasoning"] = "".join(reasoning)
+        if norm_tools:
+            msg["tool_calls"] = norm_tools
         return msg
 
     def health(self) -> bool:

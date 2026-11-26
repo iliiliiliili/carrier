@@ -164,10 +164,10 @@ def _infer_target(name: str, args: dict[str, Any], project_dir: str | None = Non
     }
     if name in _provider_hosts:
         return _provider_hosts[name]
-    # run / exec_code: scope = the capability being exercised (sandbox
-    # profile, or the unsandboxed local-exec scope). compute = default (no
-    # target needed).
-    if name in ("run", "terminal_start", "exec_code"):
+    # run / bg_run / exec_code: scope = the capability being exercised
+    # (sandbox profile, or the unsandboxed local-exec scope). compute =
+    # default (no target needed).
+    if name in ("run", "bg_run", "terminal_start", "exec_code"):
         if args.get("execution") == "local":
             return "local-exec"
         from ..exec.runner import profile_scope
@@ -249,6 +249,29 @@ def _gate_question(tool: Tool, args: dict[str, Any], target: str | None) -> dict
     if target and tool.risk in (Risk.EXEC, Risk.EXEC_LOCAL, Risk.NET):
         q["scope"] = target
     return q
+
+
+def is_free_text_reply(question: Any, answer: Any) -> bool:
+    """True iff the user answered a permission/confirmation prompt with FREE
+    TEXT rather than clicking one of its predefined option buttons.
+
+    - Question *has* options, answer matches one → False (a button click)
+    - Question *has* options, answer is none of them → True (free text)
+    - Question has *no* options (e.g. an ``ask_user`` free-form question) →
+      False — any reply to such a question is a direct answer, not a
+      "redirect the model" signal.
+
+    When this returns True on a permission gate, the model is expected to
+    TALK or ACT DIFFERENTLY based on the user's text — NOT to re-issue the
+    gated call and NOT to treat the text as a plain accept/decline.
+    """
+    q = getattr(question, "question", None)
+    q = q if isinstance(q, dict) else (question if isinstance(question, dict) else {})
+    opts = q.get("options") or []
+    if not opts:
+        return False
+    s = str(answer).strip()
+    return not any(s == str(o).strip() for o in opts)
 
 
 def _block_reason(tool: Tool, args: dict[str, Any], target: str | None) -> str:

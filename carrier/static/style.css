@@ -290,6 +290,9 @@ select {
 .question-card .q-msg { color: var(--fg-dim); margin-bottom: 8px; font-size: 13px; }
 .question-card .q-risk { font-size: 11.5px; color: var(--danger); margin-bottom: 10px; }
 .question-card .question-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.question-card .q-reply-hint { font-size: 11.5px; color: var(--fg-faint); margin-top: 4px; }
+.question-card .q-multiopt { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--bg-3); border: 1px solid var(--border-strong); border-radius: 6px; cursor: pointer; font-size: 13px; }
+.question-card .q-multi-cb { accent-color: var(--accent); }
 
 /* ── slim status bar (working… + controls) ───────────────────────────── */
 .progress {
@@ -554,3 +557,78 @@ button.ghost:hover { color: var(--fg); background: var(--bg-3); }
   .composer { padding: 10px 14px 12px; }
   .progress { padding: 8px 14px; }
 }
+
+/* ── exec_code: highlighted expandable source block ───────────────────── */
+.thread .code-block { margin: 8px 0 4px; }
+.thread .code-block summary {
+  cursor: pointer; font-size: 11.5px; color: var(--fg-dim);
+  font-family: var(--mono); user-select: none; padding: 2px 0;
+}
+.thread .code-block summary:hover { color: var(--fg); }
+.thread .code-block .code-block-pre {
+  font-family: var(--mono); font-size: 12px; line-height: 1.55;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 9px 11px; margin: 4px 0 0; overflow-x: auto; white-space: pre;
+}
+.thread .code-block .tk-kw  { color: var(--accent); font-weight: 600; }
+.thread .code-block .tk-str { color: var(--accent-2); }
+.thread .code-block .tk-num { color: var(--warn); }
+.thread .code-block .tk-com { color: var(--fg-faint); font-style: italic; }
+.thread .code-block .tk-dec { color: var(--warn); }
+.thread .code-block .tk-id  { color: var(--fg); }
+
+/* ── composer footer: pending changes keep/reject ───────────────────────── */
+.git-pending {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 4px 2px 8px; border: 1px solid var(--border-strong);
+  border-radius: 8px; background: var(--bg-3); font-size: 12px;
+}
+.git-pending-count { color: var(--warn); font-weight: 600; cursor: default; }
+.gp-btn {
+  border: 1px solid var(--border-strong); background: var(--bg-2);
+  color: var(--fg); border-radius: 6px; padding: 3px 9px; font-size: 11.5px;
+  cursor: pointer;
+}
+.gp-btn:hover { border-color: var(--accent); }
+.gp-accept { color: var(--accent-2); border-color: rgba(63,185,80,0.4); }
+.gp-accept:hover { background: rgba(63,185,80,0.12); border-color: var(--accent-2); }
+.gp-reject { color: var(--danger); border-color: rgba(248,81,73,0.4); }
+.gp-reject:hover { background: rgba(248,81,73,0.12); border-color: var(--danger); }
+/* live streaming blocks */
+.thread .thinking-block[data-live] .thinking-label { color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.thread .thinking-block .thinking-body { max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
+/* .lt-text is now a <div> with rendered markdown — the .msg-body styles
+   (h1-h4, code, pre, ul, ol, blockquote, table) apply to its children. */
+.msg.assistant .lt-text > :first-child { margin-top: 0; }
+.msg.assistant .lt-text > :last-child { margin-bottom: 0; }
+@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+/* ── diff modal: changed files → per-file diff ───────────────────────── */
+.git-pending-count.click { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; }
+.git-pending-count.click:hover { color: var(--accent); }
+.diff-modal { max-width: 1040px; }
+.diff-modal .diff-spacer { flex: 1; }
+.diff-modal .diff-proj { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-body { display: flex; min-height: 200px; max-height: 72vh; }
+.diff-list {
+  width: 320px; min-width: 240px; flex: 0 0 auto;
+  border-right: 1px solid var(--border); overflow-y: auto; padding: 8px;
+}
+.diff-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 7px; cursor: pointer;
+}
+.diff-row:hover { background: var(--bg-3); }
+.diff-row.on { background: var(--bg-3); box-shadow: inset 2px 0 0 var(--accent); }
+.diff-name { flex: 1; word-break: break-all; font-size: 12.5px; }
+.diff-num { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); white-space: nowrap; }
+.diff-view { flex: 1; overflow: auto; padding: 10px 12px; background: var(--bg); }
+.diff-pre { font-family: var(--mono); font-size: 12px; line-height: 1.5; margin: 0; white-space: pre; }
+.df-line { white-space: pre; }
+.df-add { color: #7ee787; }
+.df-del { color: var(--danger); }
+.df-ctx { color: var(--fg-faint); }
+.df-capped { color: var(--fg-dim); font-style: italic; padding: 4px 0; }
+/* diff meta / hunk headers: dim */
+.diff-pre > .df-line:first-child { color: var(--fg-dim); }
+

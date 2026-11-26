@@ -68,7 +68,21 @@
             <span class="model-dot"></span>
             <span class="model-name" id="model-name">qwen3.8:27b</span>
           </span>
+          <select id="mode-pick" class="mode-pick" title="How the agent behaves for the next run — permission strictness and prompting style">
+            <option value="" selected>project default</option>
+            <option value="directed">directed — confirm everything risky</option>
+            <option value="semi-auto">semi-auto — allowlisted runs free, rest asks</option>
+            <option value="cautious">cautious — confirm every write/net/exec, even previously granted</option>
+            <option value="autonomous">autonomous — no mid-run prompts, blocked if ungranted</option>
+            <option value="proactive">proactive — autonomous + asks for all needed permissions up front</option>
+          </select>
           <span class="caps" id="caps" title="Capability groups — hover for details"></span>
+          <span id="git-pending" class="git-pending" hidden title="Uncommitted changes — click the count to see the diff">
+            <span id="git-pending-count" class="git-pending-count click" title="Show changed files &amp; diff"></span>
+            <button type="button" id="git-accept" class="gp-btn gp-accept" title="Commit all pending changes (keep)">keep</button>
+            <button type="button" id="git-reject" class="gp-btn gp-reject" title="Discard all uncommitted changes">reject</button>
+            <button type="button" id="git-undo" class="gp-btn" title="Undo the last accept (reset one commit)">undo</button>
+          </span>
           <span class="model-tokens" id="model-tokens" hidden></span>
           <button type="submit" id="composer-send" title="Send">Send</button>
         </div>
@@ -95,6 +109,25 @@
   </div>
 
   <div id="toast" class="toast" hidden></div>
+
+  <!-- ── diff modal: changed files -> per-file diff ──────────────────── -->
+  <div id="diff-modal" class="modal-backdrop" hidden>
+    <div class="modal diff-modal">
+      <div class="modal-head">
+        <strong>Changes</strong>
+        <span id="diff-proj" class="diff-proj muted"></span>
+        <span class="diff-spacer"></span>
+        <button type="button" id="diff-keep" class="gp-btn gp-accept" title="Commit all pending changes (keep)">keep</button>
+        <button type="button" id="diff-reject" class="gp-btn gp-reject" title="Discard all uncommitted changes">reject</button>
+        <button type="button" id="diff-undo" class="gp-btn" title="Undo the last accept">undo</button>
+        <button id="diff-close" class="ghost" title="Close">✕</button>
+      </div>
+      <div class="diff-body">
+        <div class="diff-list" id="diff-list"></div>
+        <div class="diff-view" id="diff-view"></div>
+      </div>
+    </div>
+  </div>
 
   <!-- ── settings modal ─────────────────────────────────────────────── -->
   <div id="modal" class="modal-backdrop" hidden>

@@ -90,11 +90,58 @@ def profile_scope(profile: str) -> str | None:
     return PROFILE_SCOPES.get(profile, PROFILE_SCOPES.get(profile, "sandbox:" + profile))
 
 
+@dataclass
+class BgTask:
+    """A background command: launched, the agent keeps working, and a
+    completion signal (``ExecutionRunner.on_bg_done``) fires when it exits."""
+
+    bid: str
+    command: str
+    execution: str
+    profile: str
+    session_id: str | None
+    started_at: float
+    proc: asyncio.subprocess.Process
+    state: str = "running"          # running | done | killed
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    duration: float = 0.0
+    scratch: str | None = None
+
+    def to_dict(self, include_output: bool = False) -> dict:
+        d = {
+            "background_id": self.bid,
+            "command": self.command,
+            "execution": self.execution,
+            "profile": self.profile,
+            "state": self.state,
+            "started_at": self.started_at,
+            "age_seconds": round(time.time() - self.started_at, 1),
+        }
+        if self.state == "running":
+            d["note"] = "still running — keep working; poll bg_status or read bg_output (partial)"
+        else:
+            d["exit_code"] = self.exit_code
+            d["duration"] = round(self.duration, 2)
+            if include_output:
+                d["stdout"] = self.stdout[-20000:]
+                d["stderr"] = self.stderr[-20000:]
+            if self.scratch:
+                d["scratch"] = self.scratch
+        return d
+
+
 class ExecutionRunner:
     def __init__(self, cfg: GlobalConfig, notify: Callable[[str, dict], None] | None = None) -> None:
         self.cfg = cfg
         self.notify = notify or (lambda project, msg: None)
         self._background: dict[str, asyncio.subprocess.Process] = {}
+        # background COMMANDS (bg_run): the agent keeps working while these
+        # run; on_bg_done fires (session_id, bid, summary) at completion —
+        # AgentRunner routes it to the run's steer queue (the in-run signal).
+        self._bg: dict[str, BgTask] = {}
+        self.on_bg_done: Callable[[str | None, str, dict], None] | None = None
 
     # -- scratch --------------------------------------------------------------
     def make_scratch(self, project: ProjectConfig, run_id: str | None = None) -> str:
@@ -297,6 +344,109 @@ class ExecutionRunner:
             proc.kill()
             return True
         return False
+
+    # -- background COMMANDS (agent keeps working; signal on completion) ----
+    async def start_bg(self, *,
+                       project: ProjectConfig,
+                       command: str,
+                       execution: str = "sandbox",
+                       profile: str = "compute",
+                       env_name: str | None = None,
+                       cwd: str | None = None,
+                       session_id: str | None = None,
+                       label: str | None = None) -> BgTask:
+        """Launch a long-running command in the BACKGROUND.
+
+        Returns immediately with a background_id. A watcher task captures
+        stdout/stderr and, when the process exits, sets the task state and
+        fires ``self.on_bg_done(session_id, bid, summary)`` — the agent's
+        in-run completion signal (AgentRunner routes it to the steer queue).
+        """
+        if profile not in PROFILES:
+            raise ValueError(f"unknown sandbox profile {profile!r}")
+        prof = PROFILES[profile]
+        scratch = self.make_scratch(project, session_id) if prof["scratch"] else None
+        cmd = _expand_env(command, project, env_name)
+        if execution == "sandbox":
+            args = self._sandbox_args(project, cmd, cwd, profile=profile,
+                                      scratch=scratch)
+        else:
+            args = cmd
+        env = dict(os.environ)
+        env["CARRIER_PROJECT_HOME"] = cwd or project.workspace
+        if scratch:
+            env["CARRIER_SCRATCH"] = scratch
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd or (project.workspace if execution != "sandbox" else None),
+            env=env)
+        import uuid
+        bid = uuid.uuid4().hex[:8]
+        task = BgTask(bid=bid, command=command, execution=execution,
+                      profile=profile, session_id=session_id,
+                      started_at=time.time(), proc=proc, scratch=scratch)
+        self._bg[bid] = task
+        # fire-and-forget watcher
+        asyncio.get_running_loop().create_task(
+            self._watch_bg(bid), name=f"bgwatch-{bid}")
+        return task
+
+    async def _watch_bg(self, bid: str) -> None:
+        """Await a background command's exit, collect output, fire the signal."""
+        task = self._bg.get(bid)
+        if task is None:
+            return
+        t0 = time.time()
+        try:
+            out, err = await task.proc.communicate()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - report, don't crash the loop
+            task.state = "done"
+            task.exit_code = -1
+            task.stderr = f"watcher error: {e}"
+            out = err = b""
+        if task.state == "running":
+            task.state = "done"
+            task.exit_code = task.proc.returncode if task.proc.returncode is not None else -1
+            task.stdout = (out or b"").decode(errors="replace")
+            task.stderr = (err or b"").decode(errors="replace")
+            task.duration = time.time() - t0
+        summary = {
+            "background_id": bid,
+            "command": task.command,
+            "state": task.state,
+            "exit_code": task.exit_code,
+            "duration": round(task.duration, 2),
+            "stdout_tail": task.stdout[-2000:],
+            "stderr_tail": task.stderr[-2000:],
+            "scratch": task.scratch,
+        }
+        if self.on_bg_done is not None:
+            try:
+                self.on_bg_done(task.session_id, bid, summary)
+            except Exception:
+                pass
+
+    def bg_get(self, bid: str, include_output: bool = False) -> dict | None:
+        task = self._bg.get(bid)
+        return task.to_dict(include_output=include_output) if task else None
+
+    def bg_kill(self, bid: str) -> bool:
+        task = self._bg.get(bid)
+        if not task or task.state != "running":
+            return False
+        task.proc.kill()
+        task.state = "killed"   # the watcher finalizes the rest on exit
+        return True
+
+    def bg_list(self, session_id: str | None = None) -> list[dict]:
+        out = [t.to_dict() for t in self._bg.values()
+               if session_id is None or t.session_id == session_id]
+        out.sort(key=lambda d: d["started_at"], reverse=True)
+        return out
 
 
 def _expand_env(command: str | list[str], project: ProjectConfig, env_name: str | None) -> list[str]:

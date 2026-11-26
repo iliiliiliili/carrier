@@ -34,19 +34,33 @@ def quarantine_dir(project_id: str) -> Path:
     return d
 
 
-def _run(ws: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(ws), *args],
-        capture_output=True, text=True, check=check,
-    )
+# A git op that runs this long is hung (e.g. ``git add -A`` on a huge or
+# wedged repo). These run OFF the event loop (asyncio.to_thread in webapp)
+# so a slow op no longer freezes the whole server — but a hard timeout still
+# protects against a genuinely stuck git.
+_GIT_TIMEOUT = 300  # seconds
 
 
-def _run_bytes(ws: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
+def _run(ws: Path, *args: str, check: bool = True, timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(ws), *args],
+            capture_output=True, text=True, check=check, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git {' '.join(args)} timed out after {timeout}s") from e
+
+
+def _run_bytes(ws: Path, *args: str, check: bool = False,
+               timeout: int = _GIT_TIMEOUT) -> subprocess.CompletedProcess:
     """Like :func:`_run` but returns raw bytes (for binary-safe ``git show``)."""
-    return subprocess.run(
-        ["git", "-C", str(ws), *args],
-        capture_output=True, check=check,
-    )
+    try:
+        return subprocess.run(
+            ["git", "-C", str(ws), *args],
+            capture_output=True, check=check, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"git {' '.join(args)} timed out after {timeout}s") from e
 
 
 @dataclass
@@ -98,13 +112,30 @@ class GitAccept:
     def pending(self) -> list[PendingChange]:
         if not self._has_head():
             return []
-        out = _run(self.ws, "status", "--porcelain").stdout
+        # --porcelain -z: NUL-delimited, and it does NOT C-quote special
+        # characters, so paths with spaces/unicode survive intact.
+        raw = _run(self.ws, "status", "--porcelain", "-z").stdout
         changes: list[PendingChange] = []
-        for line in out.splitlines():
-            if not line.strip():
+        for rec in raw.split("\0"):
+            if not rec.strip():
                 continue
-            status, path = line[:2], line[3:]
+            status, path = rec[:2], rec[3:]
             changes.append(PendingChange(status.strip(), path))
+        # Annotate with +/- line counts for tracked changes. Binary files
+        # report ``-`` (non-numeric) and are skipped.
+        ns = _run(self.ws, "diff", "--numstat", "HEAD", check=False).stdout
+        counts: dict[str, tuple[int, int]] = {}
+        for line in ns.splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            added, deleted, fpath = parts
+            if added.isdigit() and deleted.isdigit():
+                counts[fpath] = (int(added), int(deleted))
+        for c in changes:
+            cnt = counts.get(c.path)
+            if cnt:
+                c.added_lines, c.deleted_lines = cnt
         return changes
 
     def diff(self, staged: bool = False) -> str:
@@ -113,6 +144,42 @@ class GitAccept:
         if staged:
             return _run(self.ws, "diff", "--cached").stdout
         return _run(self.ws, "diff", "HEAD").stdout
+
+    def diff_file(self, path: str) -> str:
+        """Unified diff for ONE changed file.
+
+        Handles all of ``git status``'s states so the UI always has *something*
+        to show: modified → ``git diff HEAD``; untracked/new → full content as
+        an all-additive diff; deleted → an all-deletive diff from HEAD.
+        """
+        if not self._has_head():
+            return ""
+        p = path.strip()
+        r = _run(self.ws, "diff", "HEAD", "--", p, check=False)
+        text = r.stdout
+        if text.strip():
+            return text
+        # Untracked file (no HEAD version) — show it as an addition.
+        try:
+            target = (self.ws / p).resolve()
+        except OSError:
+            return f"# {p}\n\n# (file not found)"
+        if target.is_file():
+            content = target.read_text(errors="replace")
+            lines = content.splitlines()
+            head = (f"diff --git a/{p} b/{p}\nnew file mode 100644\n"
+                    f"--- /dev/null\n+++ b/{p}\n"
+                    f"@@ -0,0 +1,{len(lines)} @@")
+            return head + "".join(f"\n+{ln}" for ln in lines)
+        # Deleted file (HEAD version, gone from worktree) — show as removal.
+        sh = _run(self.ws, "show", f"HEAD:{p}", check=False)
+        if sh.returncode == 0:
+            lines = sh.stdout.decode(errors="replace").splitlines()
+            head = (f"diff --git a/{p} b/{p}\ndeleted file mode 100644\n"
+                    f"--- a/{p}\n+++ /dev/null\n"
+                    f"@@ -1,{len(lines)} +0,0 @@")
+            return head + "".join(f"\n-{ln}" for ln in lines)
+        return f"# {p}\n\n# (no diff available)"
 
     # -- accept / reject / undo -------------------------------------------------
     def accept(self, message: str = "carrier: accept changes") -> str:

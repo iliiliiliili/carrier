@@ -38,6 +38,28 @@ def ask_user(args: dict, ctx: ToolContext) -> ToolResult:
     raise AskUser(q, purpose="ask")
 
 
+def ask_choice(args: dict, ctx: ToolContext) -> ToolResult:
+    """Multiple-choice question: present 2–6 options the user can pick from.
+
+    The user may select several options (returned comma-joined) OR reply
+    with free text — the reply is always returned verbatim as the tool
+    result, so the model decides how to interpret it.
+    """
+    opts = [str(o).strip() for o in (args.get("options") or []) if str(o).strip()]
+    if len(opts) < 2:
+        return ToolResult.failure("ask_choice needs at least 2 options "
+                                  f"(got {len(opts)}) — use ask_user for open questions")
+    opts = opts[:6]  # keep the card readable
+    q = {
+        "kind": "multi",
+        "header": args.get("header", "choose"),
+        "question": args.get("question", ""),
+        "options": opts,
+        "context": args.get("context", ""),
+    }
+    raise AskUser(q, purpose="ask")
+
+
 def request_allow(args: dict, ctx: ToolContext) -> ToolResult:
     """Ask the user to allow a scoped operation, then register the grant.
 
@@ -171,6 +193,20 @@ def tools() -> list[Tool]:
                  "context": {"type": "string"}},
               "required": ["question"]},
              ask_user, Risk.META),
+        Tool("ask_choice",
+             "Ask the user a MULTIPLE-CHOICE question: present 2–6 options to pick "
+             "from (they may select several, or reply with free text — either "
+             "answer comes back verbatim so you decide how to use it). Use for "
+             "decisions with a small known set (which file? which approach?) "
+             "instead of open-ended ask_user.",
+             {"type": "object", "properties": {
+                 "question": {"type": "string"},
+                 "header": {"type": "string"},
+                 "options": {"type": "array", "items": {"type": "string"},
+                             "description": "2–6 short options"},
+                 "context": {"type": "string"}},
+              "required": ["question", "options"]},
+             ask_choice, Risk.META),
         Tool("request_allow",
              "Ask the user to allow a scoped operation, then register a persistent grant. "
              "Use for out-of-surface file writes, a device, an unsandboxed host run "

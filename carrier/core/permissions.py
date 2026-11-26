@@ -28,6 +28,8 @@ class Mode(str, enum.Enum):
     DIRECTED = "directed"          # confirm risky actions
     SEMI_AUTO = "semi-auto"        # allowlisted auto
     AUTONOMOUS = "autonomous"      # auto within sandbox policy
+    CAUTIOUS = "cautious"          # confirm EVERY gated action, even previously granted ones
+    PROACTIVE = "proactive"        # autonomous + agent asks for all needed permissions up front
 
 
 class Risk(str, enum.Enum):
@@ -166,6 +168,18 @@ def decide(mode: Mode, risk: Risk, *,
     Returns ALLOW, CONFIRM (ask the user via the originating channel), or
     BLOCK (hard refusal; the agent must request a grant first).
 
+    Mode semantics (the "expected agent behaviour" dial):
+    - ``directed``   — confirm any risky action not inside the project home
+    - ``semi-auto``  — allowlisted hosts / granted scopes run free, rest confirm
+    - ``autonomous`` — never prompts mid-run; anything ungranted is BLOCKED
+                       (the agent must have pre-granted via request_allow)
+    - ``cautious``   — stricter than directed: a previously granted scope does
+                       NOT run silently — write / delete / exec / net all
+                       CONFIRM again every time (denials still BLOCK)
+    - ``proactive``  — autonomous's gates (no mid-run prompts), PLUS the
+                       system prompt obliges the agent to obtain ALL needed
+                       grants up front (declare_needs / request_allow)
+
     When no registry is supplied, an empty (non-persistent) one is used so a
     bare ``decide`` call never reads or writes the shared grants file.
 
@@ -182,25 +196,23 @@ def decide(mode: Mode, risk: Risk, *,
         return Decision.ALLOW
 
     if risk == Risk.NET:
-        # Network egress. Three paths:
-        #   1. Host is in the project's API allowlist → ALLOW (free fast path)
-        #   2. User explicitly granted this host (risk "net") → ALLOW
-        #   3. Neither → CONFIRM in directed/semi-auto (ask user inline, grant
-        #      on "yes"), BLOCK in autonomous (no mid-run prompts; the model
-        #      must have pre-obtained a grant via request_allow)
+        # Network egress. Paths (CAUTIOUS re-confirms previously granted hosts;
+        # AUTONOMOUS/PROACTIVE never prompt mid-run, they block instead):
+        #   1. Host is in the project's API allowlist → ALLOW (declared surface)
+        #   2. User granted this host (risk "net") and mode is not cautious → ALLOW
+        #   3. Neither → CONFIRM in directed/semi-auto/cautious; BLOCK in
+        #      autonomous/proactive (pre-grant via request_allow instead)
         if target is not None:
             if allowlist and _in_allowlist(target, allowlist):
                 return Decision.ALLOW
-            # Host-suffix match (a grant for "travian.com" covers "support.travian.com").
-            # Grant.covers() is path-based; use a host-aware check here.
-            if any(
+            if mode != Mode.CAUTIOUS and any(
                 target == g.scope or target.endswith("." + g.scope)
                 for g in registry.grants(Risk.NET)
             ):
                 return Decision.ALLOW
             if registry.is_denied(target):
                 return Decision.BLOCK
-        if mode == Mode.AUTONOMOUS:
+        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
             return Decision.BLOCK
         return Decision.CONFIRM
 
@@ -213,12 +225,13 @@ def decide(mode: Mode, risk: Risk, *,
         # Outside the project dir:
         if registry.strict_forbidden(risk, target or ""):
             return Decision.CONFIRM
-        if registry.has_grant(target or "", risk):
+        if mode != Mode.CAUTIOUS and registry.has_grant(target or "", risk):
             return Decision.ALLOW
-        # No grant for an outside scope. Directed/semi-auto: the agent may ask
-        # (ask-once-then-allow). Autonomous: hard-block — the agent must first
-        # obtain a grant via request_allow (no unattended external writes).
-        if mode == Mode.AUTONOMOUS:
+        # No grant for an outside scope. Directed/semi-auto/cautious: the
+        # agent may ask (ask-once-then-allow). Autonomous/proactive: hard-block
+        # — the agent must first obtain a grant via request_allow (no
+        # unattended external writes).
+        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
             return Decision.BLOCK
         return Decision.CONFIRM
 
@@ -230,16 +243,18 @@ def decide(mode: Mode, risk: Risk, *,
         if target:
             if registry.strict_forbidden(risk, target):
                 return Decision.CONFIRM
-            if registry.has_grant(target, Risk.EXEC):
+            if mode != Mode.CAUTIOUS and registry.has_grant(target, Risk.EXEC):
                 return Decision.ALLOW
             if registry.is_denied(target):
                 return Decision.BLOCK
             # Auto-allow sandboxed exec (compute / web / web_scratch / build) by
             # default — the project can turn this off via ``allow_sandbox_exec``.
-            # ``device`` (hardware) and ``local-exec`` are NOT covered here.
-            if allow_sandbox_exec and target != "sandbox:device":
+            # CAUTIOUS re-confirms even auto-allowed scopes (a deliberate
+            # choice to be asked every time). ``device`` (hardware) and
+            # ``local-exec`` are NOT covered and still require a grant.
+            if mode != Mode.CAUTIOUS and allow_sandbox_exec and target != "sandbox:device":
                 return Decision.ALLOW
-            if mode == Mode.AUTONOMOUS:
+            if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
                 return Decision.BLOCK
             return Decision.CONFIRM
         # No target (default compute profile).
@@ -260,11 +275,11 @@ def decide(mode: Mode, risk: Risk, *,
         scope = target or "local-exec"
         if declared_surface and target and _in_surface(target, declared_surface):
             return Decision.ALLOW
-        if registry.has_grant(scope, Risk.EXEC_LOCAL):
+        if mode != Mode.CAUTIOUS and registry.has_grant(scope, Risk.EXEC_LOCAL):
             return Decision.ALLOW
         if registry.is_denied(scope):
             return Decision.BLOCK
-        if mode == Mode.AUTONOMOUS:
+        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
             return Decision.BLOCK
         return Decision.CONFIRM
 

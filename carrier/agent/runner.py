@@ -60,6 +60,10 @@ class AgentRunner:
         self.stores = stores or {}
         self.perm = PermissionRegistry()
         self.runner_exec = ExecutionRunner(cfg, notify=self.notify_local)
+        # Completion signal for background commands (bg_run): route to the
+        # run's steer queue so the model learns at its NEXT step that the
+        # command finished (and can read bg_output for the results).
+        self.runner_exec.on_bg_done = self._bg_done_signal
         self.workers = None  # WorkerSupervisor, set by the API app
         self._running: dict[str, asyncio.Task] = {}
         self._steers: dict[str, list[str]] = {}
@@ -188,6 +192,28 @@ class AgentRunner:
             return q.pop(0)
         return ""
 
+    # -- background-command completion signal ---------------------------------
+    def _bg_done_signal(self, session_id: str | None, bid: str,
+                        summary: dict) -> None:
+        """Fired by ExecutionRunner when a bg_run command exits.
+
+        Delivered to the run as a steer message (its in-run signal channel):
+        the model sees it at the next agent step and can read the output via
+        bg_output or act on it. If the session is gone (run finished/ended),
+        the signal is dropped — the result is still retrievable via bg_output
+        while the task record lives.
+        """
+        if session_id is None or session_id not in self._running:
+            return
+        state = summary.get("state", "done")
+        code = summary.get("exit_code")
+        verb = "finished" if state == "done" else "stopped"
+        line = (f"[background command {bid} {verb} "
+                f"(exit {code}, {summary.get('duration', 0)}s) — "
+                f"read its output with bg_output(terminal_id={bid}) or act "
+                f"on the result now.]")
+        self.steer(session_id, line)
+
     # -- pause / resume / stop -------------------------------------------------
     def _gate(self, session_id: str) -> asyncio.Event:
         """The per-session pause gate (created lazily; SET == may proceed)."""
@@ -268,7 +294,7 @@ class AgentRunner:
                "pause_gate": lambda: self.pause_gate(session_id)}
         graph = build_graph(ctx)
         messages: list[dict[str, str]] = [
-            {"role": "system", "content": self._system_prompt(project)}
+            {"role": "system", "content": self._system_prompt(project, mode)}
         ]
         for turn in (history or []):
             role = turn.get("role", "user")
@@ -342,13 +368,32 @@ class AgentRunner:
         - a permission gate (question has ``target``): only the
           "Always allow this scope" option registers a persistent grant; a
           plain "yes" allows just this one call.
+        - a FREE-TEXT reply (not one of the option buttons) neither grants
+          nor denies — the text is routed back to the model (see
+          ``tools_node``) so it can talk, clarify, or act differently.
         """
         q = getattr(question, "question", None)
         if not isinstance(q, dict):
             q = question if isinstance(question, dict) else {}
         low = str(answer).lower()
-        thread = (config.get("configurable") or {}).get("thread_id")
+        # Free-text reply: the model must decide what to do with it — do NOT
+        # register a grant. A denial IS recorded when the question carries a
+        # grantable scope: declare_needs re-dispatches on resume, and without
+        # a terminal state (grant or denial) it would re-prompt forever. The
+        # model receives the user's text and can still ask again via
+        # ask_user or request the scope via request_allow.
+        from ..tools.base import is_free_text_reply
         from ..core.permissions import Risk
+        if is_free_text_reply(question, answer):
+            ft_scope = q.get("scope")
+            if ft_scope:
+                try:
+                    ft_risk = Risk(q.get("risk", "write"))
+                except ValueError:
+                    ft_risk = Risk.WRITE
+                self.perm.deny(ft_scope)
+            return
+        thread = (config.get("configurable") or {}).get("thread_id")
 
         def _grant(scope: str, risk_val: str) -> None:
             try:
@@ -375,7 +420,38 @@ class AgentRunner:
             self.cfg, "default_model", "") or ""
 
     @staticmethod
-    def _system_prompt(project: ProjectConfig) -> str:
+    def _system_prompt(project: ProjectConfig, mode: Mode | None = None) -> str:
+        m = mode or Mode(project.mode_default)
+        # Per-mode behaviour contract — what the user gets when they pick a
+        # mode from the composer, in the agent's own words.
+        mode_note = {
+            Mode.DIRECTED:
+                "- MODE (directed): you will be CONFIRMED on every risky action "
+                "outside the project home. Expect a prompt before each one; "
+                "batch your needs and prefer one prompt with clear rationale.",
+            Mode.SEMI_AUTO:
+                "- MODE (semi-auto): allowlisted hosts and granted scopes run "
+                "without prompting; anything new will prompt the user once, "
+                "after which it is allowed for the session.",
+            Mode.CAUTIOUS:
+                "- MODE (cautious): the user wants to be ASKED EVERY TIME a "
+                "write, delete, exec, or network action runs — even scopes they "
+                "already granted. Do not assume a previous \"yes\" still holds; "
+                "a prompt will appear for each such action. Explain each one "
+                "clearly so the user can say yes quickly.",
+            Mode.AUTONOMOUS:
+                "- MODE (autonomous): NO mid-run prompts. Any capability that is "
+                "not already granted is BLOCKED, so obtain everything you need "
+                "FIRST (declare_needs / request_allow), then work unattended.",
+            Mode.PROACTIVE:
+                "- MODE (proactive): like autonomous (no mid-run prompts; "
+                "ungranted capabilities are blocked) PLUS you MUST declare ALL "
+                "needed capabilities up front: before doing any work, call "
+                "declare_needs (sandbox profiles / local-exec) and request_allow "
+                "(out-of-surface paths, network hosts) for everything the task "
+                "will touch, in as few prompts as possible. Only then start "
+                "working.",
+        }.get(m, f"- Mode: {m.value}.")
         return (
             "You are carrier, an autonomous software agent operating on the "
             f"project '{project.name}'.\n"
@@ -387,8 +463,9 @@ class AgentRunner:
             "when the user refers to files vaguely ('that config', 'the tests').\n"
             "- If you are unsure WHERE something is, search from the project home "
             "(glob/grep/list_dir) before asking the user.\n"
-            f"- Mode: {project.mode_default}. Writes are free inside the project "
-            "home; operations outside the declared surface require request_allow "
+            + mode_note + "\n"
+            "Baseline permissions: writes are free inside the project home; "
+            "operations outside the declared surface require request_allow "
             "first; network calls to hosts outside the project's API allowlist "
             "require a grant (request_allow with risk=net, scope=<host>) or an "
             "inline user approval.\n"
@@ -443,6 +520,13 @@ class AgentRunner:
             "(code is piped to the interpreter — no shell quoting). Great for "
             "batch/data work. The sandbox has python3 but NOT node, so use "
             "execution=local for nodejs.\n"
+            "- BACKGROUND COMMANDS: for anything expected to take more than "
+            "~30s (full test suites, installs, builds, long data jobs), use "
+            "bg_run — it starts the command and RETURNS IMMEDIATELY so you "
+            "can keep doing other work. You get a signal on a later step "
+            "('[background command … finished]'); then read the result with "
+            "bg_output. Check progress with bg_status; stop early with "
+            "bg_kill. Short/interactive commands use `run` as usual.\n"
             "- TOOL CALLS: make at most ONE tool call per turn. Issue the single "
             "most useful call now, observe its result, then issue the next. Do "
             "not batch several tool calls into one turn — they are executed one "

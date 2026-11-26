@@ -203,9 +203,44 @@
       addToolStep(ev);
     } else if (ev.kind === "tool_done") {
       finishToolStep(ev);
+    } else if (ev.kind === "thinking_delta") {
+      // LIVE model reasoning: append to the live thinking block (created on
+      // the first delta). This replaces the old static "thinking…" wait —
+      // you can watch the model think as it thinks.
+      const t = ev.text || "";
+      if (!t.trim()) { addActivity("🤔", "thinking…", "interrupt"); return; }
+      let block = document.querySelector("#thread .thinking-block[data-live='1']");
+      if (block) {
+        block.querySelector(".thinking-body").textContent += t;
+      } else {
+        block = addThinkingBlock(t, true);
+      }
+      const b = block.querySelector(".thinking-body");
+      _maybeScroll(b);  // only auto-scroll if user is near the bottom
+      addActivity("🤔", "thinking…", "interrupt");
+      updateStepCounter();
+      return; // no extra activity line per delta
+    } else if (ev.kind === "text_delta") {
+      // LIVE model prose: append to the live assistant message and re-render
+      // markdown (throttled). The user sees formatted output as it streams.
+      const t = ev.text || "";
+      if (!t.trim()) { addActivity("✍", "writing…", "interrupt"); return; }
+      let d = _liveTextEl();
+      if (d) {
+        d._raw += t;
+        _scheduleLiveRender();
+      } else {
+        d = _addLiveTextMsg(t);
+      }
+      // smart-scroll the thread (only if user is near the bottom)
+      const m = _liveTextMsg();
+      if (m) _maybeScroll(m);
+      addActivity("✍", "writing…", "interrupt");
+      return;
     } else if (ev.kind === "assistant_text") {
-      // Live prose from the model → straight into the chat window.
-      addMessage("assistant", ev.text || "");
+      // Final prose from the model (or the end of a streamed turn).
+      if (_liveTextMsg()) { _endLiveText(ev.text); }
+      else { addMessage("assistant", ev.text || ""); }
       state._lastLiveText = ev.text;
     } else if (ev.kind === "paused") {
       setPausedUI(true);
@@ -214,11 +249,17 @@
     } else if (ev.kind === "interrupt") {
       // A question is asked next (rendered when the 'question' event arrives).
     } else if (ev.kind === "thinking") {
-      // The model's reasoning (Qwen3 `reasoning`). Render as a visible,
-      // expandable block. It never hides the prose — that lives in its own
-      // .msg.assistant message. Empty thinking (a turn with no reasoning)
-      // is simply omitted.
-      if ((ev.text || "").trim()) addThinkingBlock(ev.text);
+      // The model's reasoning (Qwen3 `reasoning`). If we already built it up
+      // LIVE (thinking_delta), just close the live block — don't duplicate.
+      // Otherwise (non-streaming backend) render the full block now.
+      const live = document.querySelector("#thread .thinking-block[data-live='1']");
+      if (live) {
+        delete live.dataset.live;
+        const lbl = live.querySelector(".thinking-label");
+        if (lbl) lbl.textContent = "thinking";
+      } else if ((ev.text || "").trim()) {
+        addThinkingBlock(ev.text);
+      }
     } else if (ev.kind === "done") {
       // step-completed marker; the tool row already shows its duration.
     } else if (ev.kind === "steer") {
@@ -257,17 +298,22 @@
     if (p) p.hidden = false;
   }
 
-  // Steps render inline in the chat body now — scroll the thread.
-  function _scrollMain() {
-    const t = $("#thread");
-    if (t) t.scrollTop = t.scrollHeight;
+  // ── smart scroll: only auto-scroll if the user is already near the bottom ──
+  // If the user has scrolled UP to read, we do NOT yank them back down.
+  const _NEAR_BOTTOM = 100; // px tolerance
+  function _isNearBottom(container) {
+    return container.scrollTop + container.clientHeight >= container.scrollHeight - _NEAR_BOTTOM;
+  }
+  function _maybeScroll(container) {
+    if (_isNearBottom(container)) container.scrollTop = container.scrollHeight;
   }
 
   function appendThread(node) {
     const t = $("#thread");
     if (!t) return node;
+    const wasNear = _isNearBottom(t);
     t.appendChild(node);
-    _scrollMain();
+    if (wasNear) t.scrollTop = t.scrollHeight;
     return node;
   }
 
@@ -279,16 +325,67 @@
   // A visible, expandable "thinking" block (the model's reasoning). Collapsed
   // by default — click to reveal the text. It sits in the chat body alongside
   // the prose and never hides it.
-  function addThinkingBlock(text) {
+  function addThinkingBlock(text, live = false) {
     const det = el("details", "thinking-block run-step");
+    if (live) det.dataset.live = "1";
     const sum = el("summary", "thinking-sum");
     sum.appendChild(el("span", "thinking-icon", "✦"));
-    sum.appendChild(el("span", "thinking-label", "thinking"));
+    sum.appendChild(el("span", "thinking-label", live ? "thinking…" : "thinking"));
     det.appendChild(sum);
     const body = el("div", "thinking-body");
     body.textContent = text;
     det.appendChild(body);
     appendThread(det);
+    return det;
+  }
+
+  // A live assistant message that streaming text_delta events keep appending
+  // to (data-live marker). Renders markdown LIVE (throttled) so the user sees
+  // formatted output while it's still being generated.
+  function _liveTextMsg() {
+    const live = document.querySelector("#thread .msg.assistant[data-live='1'] .msg-body");
+    return live ? live.closest(".msg") : null;
+  }
+  function _liveTextEl() {
+    return document.querySelector("#thread .msg.assistant[data-live='1'] .lt-text");
+  }
+  function _addLiveTextMsg(text) {
+    const wrap = el("div", "msg assistant");
+    wrap.dataset.live = "1";
+    wrap.appendChild(el("div", "msg-who", "carrier"));
+    const body = el("div", "msg-body");
+    const d = el("div", "lt-text");
+    d.innerHTML = renderMarkdown(text);
+    d._raw = text;  // store the raw (unrendered) text for incremental append
+    body.appendChild(d);
+    wrap.appendChild(body);
+    appendThread(wrap);
+    return d;
+  }
+  // Throttled markdown re-render (~80ms) so we don't rebuild the DOM on every
+  // single token but the user still sees formatted output within ~100ms.
+  let _ltRenderTimer = null;
+  function _scheduleLiveRender() {
+    if (_ltRenderTimer) return;
+    _ltRenderTimer = setTimeout(() => {
+      _ltRenderTimer = null;
+      const d = _liveTextEl();
+      if (!d || d._raw == null) return;
+      d.innerHTML = renderMarkdown(d._raw);
+    }, 80);
+  }
+  function _endLiveText(finalText) {
+    // Cancel any pending throttle; do the final render now.
+    if (_ltRenderTimer) { clearTimeout(_ltRenderTimer); _ltRenderTimer = null; }
+    const live = _liveTextMsg();
+    if (!live) return;
+    delete live.dataset.live;
+    const d = live.querySelector(".lt-text");
+    if (d) {
+      // Prefer the authoritative final text; fall back to accumulated deltas.
+      const src = (finalText != null && finalText.trim()) ? finalText : (d._raw || d.textContent);
+      d.innerHTML = renderMarkdown(src);
+    }
   }
 
   function updateStepCounter() {
@@ -345,7 +442,15 @@
         (obj.profile ? " · " + obj.profile : "") +
         (obj.duration != null ? " · " + fmtDur(obj.duration) : ""));
       container.appendChild(head);
-      const rest = { ...obj }; delete rest.exit_code; delete rest.timed_out;
+      // exec_code: show the executed source as a highlighted, expandable
+      // block right under the status line (before the output).
+      if (obj.code) {
+        container.appendChild(_codeBlock(
+          (obj.language || "python") + "  ·  " + (obj.execution || "sandbox"),
+          String(obj.code), obj.language || "python"));
+      }
+      const rest = { ...obj };
+      delete rest.exit_code; delete rest.timed_out; delete rest.code;
       const dl = el("dl", "tv-kv");
       for (const [k, val] of Object.entries(rest)) {
         dl.appendChild(el("dt", (k === "stdout" || k === "stderr") ? "tv-field" : null, k));
@@ -355,6 +460,60 @@
       return;
     }
     _renderValue(container, obj);
+  }
+
+  // ── lightweight Python/JS syntax highlighting (no external deps) ──────────
+  const _PY_KEYWORDS = new Set(("def class return if elif else for while try except " +
+    "finally raise import from as with lambda pass break continue global nonlocal " +
+    "async await yield in not and or is None True False del assert match case").split(" "));
+  const _JS_KEYWORDS = new Set(("const let var function return if else for while " +
+    "try catch finally throw new class extends import from export default typeof " +
+    "of in switch case break continue this super async await yield " +
+    "true false null undefined").split(" "));
+
+  function _escapeHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  // Tokenizer: comments, strings (incl. triple-quoted), keywords, numbers,
+  // decorators, and def/class names. Returns highlighted HTML.
+  function _highlightCode(code, lang) {
+    const keywords = lang === "js" ? _JS_KEYWORDS : _PY_KEYWORDS;
+    const isPy = lang !== "js";
+    const re = isPy
+      ? /("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(#[^\n]*|#[^\n]*$)|(@\w+)|\b(\d[\d_]*\.?\d*(?:e[+-]?\d+)?)\b|\b([A-Za-z_]\w*)\b/g
+      : /(\/\*[\s\S]*?\*\/|\/\/[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|(@\w+)|\b(\d[\d_]*\.?\d*(?:e[+-]?\d+)?)\b|\b([A-Za-z_$][\w$]*)\b/g;
+    let out = "", last = 0, m;
+    while ((m = re.exec(code))) {
+      out += _escapeHtml(code.slice(last, m.index));
+      const tok = m[0];
+      let cls = null;
+      // group layout: py = (str)(com)(dec)(num)(ident); js = (com)(str)(dec)(num)(ident)
+      if (isPy) {
+        if (m[1] != null) cls = "tk-str";
+        else if (m[2] != null) cls = "tk-com";
+      } else {
+        if (m[1] != null) cls = "tk-com";
+        else if (m[2] != null) cls = "tk-str";
+      }
+      if (!cls && m[3] != null) cls = "tk-dec";
+      if (!cls && m[4] != null) cls = "tk-num";
+      if (!cls && m[5] != null) cls = keywords.has(tok) ? "tk-kw" : "tk-id";
+      out += `<span class="${cls}">${_escapeHtml(tok)}</span>`;
+      last = m.index + tok.length;
+    }
+    out += _escapeHtml(code.slice(last));
+    return out;
+  }
+
+  function _codeBlock(title, code, lang) {
+    const det = el("details", "code-block");
+    det.open = true;
+    det.appendChild(el("summary", "code-block-sum", title));
+    const pre = el("pre", "code-block-pre");
+    pre.innerHTML = _highlightCode(code, lang === "nodejs" ? "js" : (lang === "javascript" ? "js" : "py"));
+    det.appendChild(pre);
+    return det;
   }
 
   // Primary target/command for a tool's args — shown inline in the summary.
@@ -477,7 +636,7 @@
       renderToolResult(out, ev.result);
       det.appendChild(out);
     }
-    _scrollMain();
+    _maybeScroll($("#thread"));
   }
 
   function resetProgressLines() {
@@ -522,6 +681,180 @@
     t.title = "total LLM tokens used in the current run (prompt + completion)";
   }
 
+  // ── composer footer: pending-changes keep/reject controls ─────────────────
+  // The project workspace's uncommitted changes surface RIGHT HERE (not just
+  // in Settings→Git): a count chip + keep (commit) / reject (discard) / undo.
+  async function refreshGitPending() {
+    const box = $("#git-pending");
+    if (!box || !state.project) { if (box) box.hidden = true; return; }
+    let pending = [];
+    try { pending = (await api(`/projects/${state.project.id}/pending`)) || []; }
+    catch { box.hidden = true; return; }
+    if (!pending.length) { box.hidden = true; return; }
+    box.hidden = false;
+    const n = pending.length;
+    const count = $("#git-pending-count");
+    count.textContent = `${n} changed`;
+    count.title = pending.map((c) => c.status + " " + c.path).join("\n");
+    count.onclick = openDiff;  // click the count → changed files + diff
+  }
+  function bindGitPending() {
+    const accept = $("#git-accept");
+    const reject = $("#git-reject");
+    const undo = $("#git-undo");
+    if (accept) accept.onclick = async () => {
+      if (!state.project) return;
+      const message = prompt("commit message", "carrier: accept changes");
+      if (message == null) return;
+      try {
+        const r = await api(`/projects/${state.project.id}/accept`,
+          { method: "POST", body: { message } });
+        toast(`kept ✓ ${r.sha || ""}`);
+        await refreshGitPending();
+      } catch (e) { toast(`keep failed: ${e.message}`); }
+    };
+    if (reject) reject.onclick = async () => {
+      if (!state.project) return;
+      if (!confirm("Reject ALL uncommitted changes in the project workspace?")) return;
+      try {
+        await api(`/projects/${state.project.id}/reject`, { method: "POST" });
+        toast("rejected — workspace reverted");
+        await refreshGitPending();
+      } catch (e) { toast(`reject failed: ${e.message}`); }
+    };
+    if (undo) undo.onclick = async () => {
+      if (!state.project) return;
+      if (!confirm("Undo the last keep (reset the workspace one commit)?")) return;
+      try {
+        const r = await api(`/projects/${state.project.id}/undo`, { method: "POST" });
+        toast(`undone → ${r.sha || ""}`);
+        await refreshGitPending();
+      } catch (e) { toast(`undo failed: ${e.message}`); }
+    };
+  }
+
+  // ── diff modal: changed files → per-file unified diff ──────────────
+  // Clicking the “N changed” count in the composer footer (or the same row in
+  // Settings→Git) opens this modal: a file list on the left, and the unified
+  // diff for the selected file on the right (+ green / − red).
+  let _diffFiles = [];
+
+  function _diffLang(path) {
+    const e = (path.split("/").pop() || "").split(".").pop().toLowerCase();
+    if (["js", "mjs", "cjs", "jsx", "ts", "tsx", "json"].includes(e)) return "js";
+    return "py";  // default tokenizer; unknown langs still render fine
+  }
+
+  function _hlDiffLine(line, lang) {
+    // unified-diff meta lines (headers, hunk markers) render as plain text
+    if (/^(diff --git|index |new file|deleted file|old mode|new mode|similarity|rename |Binary files|--- |\+\+\+ |@@)/.test(line))
+      return _escapeHtml(line);
+    if (line.startsWith("+") && line.length > 1)
+      return `<span class="df-add">+</span>` + _highlightCode(line.slice(1), lang);
+    if (line.startsWith("-") && line.length > 1)
+      return `<span class="df-del">−</span>` + _highlightCode(line.slice(1), lang);
+    return `<span class="df-ctx"> </span>` + _escapeHtml(line.slice(1) || "");
+  }
+
+  async function _renderDiffView(path) {
+    const view = $("#diff-view");
+    view.innerHTML = "";
+    if (!state.project) return;
+    view.appendChild(el("div", "muted", `loading ${path} …`));
+    let d;
+    try {
+      const q = path.split("/").map(encodeURIComponent).join("/");
+      d = (await api(`/projects/${state.project.id}/pending/${q}`)) || {};
+    } catch (e) { d = { diff: "# (failed to load)\n# " + e.message }; }
+    view.innerHTML = "";
+    const text = d.diff || "";
+    if (!text.trim()) { view.appendChild(el("div", "muted", "(no changes for this file)")); return; }
+    const lang = _diffLang(path);
+    const pre = el("pre", "diff-pre");
+    const lines = text.replace(/\n$/, "").split("\n");
+    const CAP = 4000;  // keep huge diffs (e.g. reformats) from jamming the DOM
+    const show = Math.min(lines.length, CAP);
+    let html = "";
+    for (let i = 0; i < show; i++) html += `<div class="df-line">${_hlDiffLine(lines[i], lang)}</div>`;
+    pre.innerHTML = html;
+    if (lines.length > CAP)
+      pre.appendChild(el("div", "df-capped", `… ${lines.length - CAP} more lines not shown`));
+    view.appendChild(pre);
+  }
+
+  function _diffRow(c, i) {
+    const row = el("div", "diff-row" + (i === 0 ? " on" : ""));
+    const isUntracked = c.status.includes("?");
+    const s = isUntracked ? "?" : (c.status[0] || c.status);
+    const gcls = { M: "sm", A: "sa", D: "sd", R: "sr" };
+    row.appendChild(el("span", "git-status " + (gcls[s] || "sn"), s));
+    const name = el("span", "diff-name", c.path); name.title = c.path;
+    row.appendChild(name);
+    if (c.added_lines || c.deleted_lines)
+      row.appendChild(el("span", "diff-num", `+${c.added_lines} −${c.deleted_lines}`));
+    row.onclick = () => {
+      document.querySelectorAll("#diff-list .diff-row").forEach((r) => r.classList.remove("on"));
+      row.classList.add("on");
+      _renderDiffView(c.path);
+    };
+    return row;
+  }
+
+  async function openDiff(preselectPath) {
+    if (!state.project) return;
+    const m = $("#diff-modal");
+    $("#diff-proj").textContent = state.project.name;
+    const list = $("#diff-list"), view = $("#diff-view");
+    list.innerHTML = ""; view.innerHTML = "";
+    view.appendChild(el("div", "muted", "select a file…"));
+    m.hidden = false;
+    let pending = [];
+    try { pending = (await api(`/projects/${state.project.id}/pending`)) || []; } catch { pending = []; }
+    _diffFiles = pending;
+    if (!pending.length) {
+      list.appendChild(el("div", "muted", "clean — nothing pending"));
+      view.innerHTML = ""; view.appendChild(el("div", "muted", "no changes to show"));
+      return;
+    }
+    pending.forEach((c, i) => list.appendChild(_diffRow(c, i)));
+    // Preselect a specific file (from Settings→Git row click), else the first.
+    const rows = [...list.querySelectorAll(".diff-row")];
+    const target = preselectPath
+      ? rows.find((r) => r.querySelector(".diff-name")?.textContent === preselectPath)
+      : rows[0];
+    if (target) target.click();
+    else if (rows[0]) rows[0].click();
+  }
+  function closeDiff() { $("#diff-modal").hidden = true; }
+
+  function bindDiff() {
+    $("#diff-close").onclick = closeDiff;
+    $("#diff-modal").onclick = (e) => { if (e.target === $("#diff-modal")) closeDiff(); };
+    const act = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
+    act("#diff-keep", async () => {
+      if (!state.project) return;
+      const message = prompt("commit message", "carrier: accept changes");
+      if (message == null) return;
+      try { const r = await api(`/projects/${state.project.id}/accept`, { method: "POST", body: { message } });
+        toast(`kept ✓ ${r.sha || ""}`); await openDiff(); await refreshGitPending(); }
+      catch (e) { toast(`keep failed: ${e.message}`); }
+    });
+    act("#diff-reject", async () => {
+      if (!state.project) return;
+      if (!confirm("Reject ALL uncommitted changes in the project workspace?")) return;
+      try { await api(`/projects/${state.project.id}/reject`, { method: "POST" });
+        toast("rejected — workspace reverted"); await openDiff(); await refreshGitPending(); }
+      catch (e) { toast(`reject failed: ${e.message}`); }
+    });
+    act("#diff-undo", async () => {
+      if (!state.project) return;
+      if (!confirm("Undo the last keep (reset the workspace one commit)?")) return;
+      try { const r = await api(`/projects/${state.project.id}/undo`, { method: "POST" });
+        toast(`undone → ${r.sha || ""}`); await openDiff(); await refreshGitPending(); }
+      catch (e) { toast(`undo failed: ${e.message}`); }
+    });
+  }
+
   // Rich hover tooltip for capability chips (shows the detail text).
   let _capTip = null;
   function _ensureCapTip() {
@@ -536,10 +869,15 @@
     tip.textContent = chip.title;
     tip.hidden = false;
     const w = tip.offsetWidth || 240;
+    const h = tip.offsetHeight || 60;
     let left = Math.min(x, window.innerWidth - w - 8);
     if (left < 8) left = 8;
     tip.style.left = left + "px";
-    tip.style.top = (y + 18) + "px";
+    // ABOVE the cursor: the chips sit in the composer footer at the bottom
+    // of the viewport, so a below-cursor tip gets cropped off-screen.
+    let top = y - h - 14;
+    if (top < 8) top = y + 18;   // no room above (edge case) → fall back below
+    tip.style.top = top + "px";
     tip.style.maxWidth = Math.min(w, 320) + "px";
   }
   function _hideCapTip() { if (_capTip) _capTip.hidden = true; }
@@ -678,20 +1016,45 @@
     if (q.question.risk) card.appendChild(el("div", "q-risk", `risk: ${q.question.risk}`));
     const actions = el("div", "question-actions");
     const opts = q.question.options || [];
-    opts.forEach((o) => {
-      const b = el("button", "q-opt", o);
-      b.onclick = () => answerQuestion(q.qid, o);
-      actions.appendChild(b);
-    });
-    if (!opts.length) {
-      const input = el("input", "q-input");
-      input.placeholder = "type your answer…";
-      input.onkeydown = (e) => { if (e.key === "Enter") answerQuestion(q.qid, input.value); };
-      const go = el("button", "q-opt", "submit");
-      go.onclick = () => answerQuestion(q.qid, input.value);
-      actions.appendChild(input);
-      actions.appendChild(go);
+    if ((q.question.kind === "multi") && opts.length) {
+      // Multiple choice: checkboxes; "send" submits the selection (comma-
+      // joined). Free-text below still works.
+      const picks = new Set();
+      opts.forEach((o) => {
+        const row = el("label", "q-multiopt");
+        const cb = el("input", "q-multi-cb");
+        cb.type = "checkbox";
+        cb.addEventListener("change", () => cb.checked ? picks.add(o) : picks.delete(o));
+        row.appendChild(cb);
+        row.appendChild(el("span", "q-multi-txt", o));
+        actions.appendChild(row);
+      });
+      const sendSel = el("button", "q-opt", "send selection");
+      sendSel.onclick = () => answerQuestion(q.qid,
+        [...picks].join(", ") || "(none selected)");
+      actions.appendChild(sendSel);
+    } else {
+      opts.forEach((o) => {
+        const b = el("button", "q-opt", o);
+        b.onclick = () => answerQuestion(q.qid, o);
+        actions.appendChild(b);
+      });
     }
+    // Free-text reply: always available. When the question has option
+    // buttons, a reply that matches none of them is treated as a free-text
+    // reply — routed to the model so it can talk, ask again, or act
+    // differently (it does NOT silently grant or refuse).
+    const hint = el("div", "q-reply-hint",
+      opts.length ? "or reply with text (the model decides how to respond)" :
+                    "type your answer");
+    actions.appendChild(hint);
+    const input = el("input", "q-input q-reply-input");
+    input.placeholder = opts.length ? "reply to the model…" : "type your answer…";
+    input.onkeydown = (e) => { if (e.key === "Enter") answerQuestion(q.qid, input.value); };
+    const go = el("button", "q-opt", opts.length ? "send reply" : "submit");
+    go.onclick = () => answerQuestion(q.qid, input.value);
+    actions.appendChild(input);
+    actions.appendChild(go);
     card.appendChild(actions);
     return card;
   }
@@ -754,6 +1117,7 @@
       addActivity("✓", `done in ${fmtDur(res.duration)}`, "tool-done");
     }
     if (state.chat) refreshChatList();
+    refreshGitPending();   // the run may have left uncommitted changes
   }
 
   // ── thread rendering ──────────────────────────────────────────────────────
@@ -764,8 +1128,10 @@
     if (role === "assistant") body.innerHTML = renderMarkdown(text);
     else body.textContent = text;
     wrap.appendChild(body);
-    $("#thread").appendChild(wrap);
-    $("#thread").scrollTop = $("#thread").scrollHeight;
+    const thread = $("#thread");
+    const wasNear = _isNearBottom(thread);
+    thread.appendChild(wrap);
+    if (wasNear) thread.scrollTop = thread.scrollHeight;
   }
 
   function clearThread() {
@@ -847,8 +1213,17 @@
       const mn = $("#model-name");
       if (mn) mn.textContent = p.model;
     }
+    // show the project's actual default mode in the "project default" option
+    // instead of just the placeholder text
+    {
+      const pick = $("#mode-pick");
+      const defOpt = pick && pick.querySelector('option[value=""]');
+      if (defOpt) defOpt.textContent = (p.mode_default || "directed") + " (project default)";
+      defOpt && (defOpt.title = "Use the project's configured mode: " + (p.mode_default || "directed"));
+    }
     loadCapabilities(id);      // footer capability-group chips
     setTokens(0);              // reset the token counter for the new project
+    refreshGitPending();       // footer keep/reject chip for this project
     await refreshChatList();
     if (chatId) {
       const match = state.chats.find((c) => c.id === chatId);
@@ -911,7 +1286,7 @@
         Object.entries(pend).forEach(([qid, meta]) =>
           onQuestion({ qid, question: meta.question || {} }));
       } catch { /* none pending */ }
-      _scrollMain();
+      _maybeScroll($("#thread"));
     } else {
       // Nothing in flight for this project — leave the UI in the idle state
       // (don't tear down a run that belongs to a different project).
@@ -989,10 +1364,13 @@
     showProgress();
     resetProgressLines();
     setPausedUI(false);
+    const modePick = $("#mode-pick");
+    const mode = modePick ? modePick.value.trim() : "";
     try {
       const { session_id, chat_id } = await api(
         `/projects/${state.project.id}/send`,
-        { method: "POST", body: { text, chat_id: state.chat.id } });
+        { method: "POST", body: { text, chat_id: state.chat.id,
+                                 mode: mode || null } });
       state.session = session_id;
       state.chat.id = chat_id;
     } catch (e) {
@@ -1219,10 +1597,15 @@
     if (!pending.length) pb.appendChild(el("div", "muted", "clean — nothing to accept"));
     const gcls = { M: "sm", A: "sa", D: "sd", R: "sr" };
     pending.forEach((c) => {
-      const row = el("div", "list-row");
+      const row = el("div", "list-row click", null);
+      row.style.cursor = "pointer";
+      row.title = "view diff";
       row.appendChild(el("span", "git-status" + (gcls[c.status] ? " " + gcls[c.status] : ""),
         c.status));
       row.appendChild(el("span", "lr-meta", c.path));
+      if (c.added_lines || c.deleted_lines)
+        row.appendChild(el("span", "lr-meta muted", `+${c.added_lines} −${c.deleted_lines}`));
+      row.onclick = () => openDiff(c.path);
       pb.appendChild(row);
     });
     body.appendChild(pb);
@@ -1387,6 +1770,8 @@
     $("#continue-run").onclick = continueRun;
     $("#progress-toggle").onclick = toggleProgressCollapsed;
     bindCapTips();   // footer capability chips: hover tooltip
+    bindGitPending(); // footer keep/reject/undo for the project workspace
+    bindDiff();       // changed-files → diff modal (opens from the footer count)
     // activity panel show/hide (reference UI keeps it collapsed by default)
     $("#panel-toggle").onclick = toggleRail;
     // settings modal

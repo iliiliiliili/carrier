@@ -166,7 +166,22 @@ def build_graph(ctx: Any):
         _progress("thinking")
         t_llm = time.time()
         try:
-            reply = backend.chat(messages, tools=tool_schemas or None)
+            if hasattr(backend, "chat_stream"):
+                # STREAMING: forward each delta as a progress event so the UI
+                # shows the model's thinking / text as it is generated (the
+                # static "thinking…" line used to be the only feedback until
+                # the whole response landed).
+                async def _delta(delta: dict, usage: dict | None) -> None:
+                    if (delta.get("reasoning") or "").strip():
+                        _progress("thinking_delta", text=str(delta.get("reasoning") or ""))
+                    if (delta.get("content") or "").strip():
+                        _progress("text_delta", text=str(delta.get("content") or ""))
+                reply = await backend.chat_stream(
+                    messages, tools=tool_schemas or None, on_delta=_delta)
+            elif hasattr(backend, "chat_async"):
+                reply = await backend.chat_async(messages, tools=tool_schemas or None)
+            else:
+                reply = backend.chat(messages, tools=tool_schemas or None)
         except Exception as e:  # noqa: BLE001 - surface to the run
             _progress("done", ms=round((time.time() - t_llm) * 1000))
             return {"messages": [{"role": "assistant",
@@ -211,7 +226,8 @@ def build_graph(ctx: Any):
         return {"messages": [reply], "steer": ""}
 
     async def tools_node(state: dict) -> dict:
-        from ..tools.base import ToolBlocked, ToolGate, ToolResult
+        from ..tools.base import (ToolBlocked, ToolGate, ToolResult,
+                                  is_free_text_reply)
         from ..tools.meta_tools import AskUser
         last = state["messages"][-1]
         tool_calls = _msg_tool_calls(last)
@@ -234,14 +250,61 @@ def build_graph(ctx: Any):
                 res = await registry.dispatch(name, args, tool_ctx)
             except ToolGate as gate:
                 # Native interrupt: the graph suspends here (via the checkpointer)
-                # and the runner resumes with the user's answer. A grant ("yes" /
-                # "always") is applied by the runner before resume, so re-dispatching
-                # with the same tool_ctx now passes the gate and executes the tool.
-                # A denial ("no" / "block") leaves the grant absent — re-dispatch
-                # raises ToolGate again, which we catch and report as a block (we
-                # do NOT re-prompt: the user has already said no once).
+                # and the runner resumes with the user's answer.
+                #
+                # Three possible answers:
+                #   1. "Yes — allow this once" → runner records a one-shot
+                #      allow; re-dispatch below passes the gate exactly once
+                #      and executes (no persistent grant).
+                #   2. "Always allow this scope" → runner registers a
+                #      persistent grant; re-dispatch passes the gate and
+                #      executes.
+                #   3. FREE-TEXT reply (a question with options + a reply that
+                #      is NOT one of the options) → runner deliberately did
+                #      NOT grant or deny; the reply is routed to the model as
+                #      tool-result guidance so it can talk, clarify, or change
+                #      approach — NOT re-issued as a gate prompt.
                 answer = interrupt(gate.question)
-                _progress("interrupt", tool=name)
+                _progress("interrupt", tool=name,
+                          answer=str(answer)[:200])
+                if is_free_text_reply(gate.question, answer):
+                    # Free-text reply: DO NOT execute the gated tool. Hand
+                    # the text to the model with explicit instructions so
+                    # it can respond — explain, ask a follow-up, try a
+                    # different approach, or request a grant via
+                    # request_allow.
+                    qtext = ((gate.question.get("question") or "")
+                             if isinstance(gate.question, dict) else "")
+                    res = ToolResult.failure(
+                        "user replied (free-text): "
+                        f"{answer!r}\n"
+                        "Instructions to the model: the user did NOT accept "
+                        "or refuse this action — they sent a text reply. Do "
+                        "NOT re-issue the same tool call. Instead: (a) "
+                        "explain to the user and stop, (b) ask a follow-up "
+                        "clarifying question via ask_user, (c) try a "
+                        "different approach, or (d) request the appropriate "
+                        "grant via request_allow if the reply suggests they "
+                        "want this capability but want more information "
+                        f"first. [gate was: {qtext}]")
+                    _progress("tool_done", tool=name,
+                              ms=round((time.time() - t_tool) * 1000),
+                              ok=False,
+                              error="free-text reply routed to model")
+                    results.append({"role": "tool", "tool_call_id": tc_id,
+                                    "name": name,
+                                    "content": _json.dumps(
+                                        {"error": res.error,
+                                         "note": "user gave a free-text reply; "
+                                                 "the model must decide "
+                                                 "whether to talk, ask "
+                                                 "again, or try a different "
+                                                 "approach"})})
+                    continue
+                # Option-button answer ("Yes — allow this once" / "Always
+                # allow this scope" / "No — refuse"). Re-dispatch: the
+                # one-shot allow or persistent grant makes the gate pass,
+                # or the denial makes it re-raise ToolGate (declined).
                 try:
                     res = await registry.dispatch(name, args, tool_ctx)
                 except ToolGate:
