@@ -86,7 +86,7 @@ class _GatedRegistry:
                         "Always allow this scope"],
         }
 
-    def schemas(self): return []
+    def schemas(self, self_dev: bool = False): return []
     async def dispatch(self, name, args, ctx):
         if ctx.registry.has_grant("/tmp/x", Risk.DELETE):
             self.executed += 1
@@ -94,7 +94,7 @@ class _GatedRegistry:
         raise ToolGate(name, self.question)
 
 
-def test_free_text_reply_routes_to_model_and_does_not_execute():
+def test_free_text_reply_routes_to_model_and_does_not_execute(home):
     perm = PermissionRegistry(persistent=False)
     reg = _GatedRegistry()
     runner = AgentRunner(GlobalConfig(),

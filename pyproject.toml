@@ -21,6 +21,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.4"]
+# Evidence tools (ev_*): the Evidence pipeline integrated in-process (no MCP).
+# `evidence-toolset` pulls in the `evidence` package it wraps. Optional so the
+# core carrier install stays light; the ev_* tools degrade gracefully with an
+# install hint when this extra is absent.
+evidence = ["evidence-toolset>=0.1.0"]
 
 [project.scripts]
 carrier = "carrier.cli:app"

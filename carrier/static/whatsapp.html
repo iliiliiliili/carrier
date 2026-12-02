@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhatsApp · Carrier</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel2: #1d212b;
+    --fg: #e7e9ee;
+    --muted: #9aa3b2;
+    --accent: #25d366;      /* whatsapp green */
+    --accent-dim: #128c7e;
+    --danger: #ff6b6b;
+    --ok: #25d366;
+    --warn: #f5a623;
+    --border: #2a2f3a;
+    --radius: 14px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 50% -10%, #1a2030 0%, var(--bg) 60%);
+    color: var(--fg);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .card {
+    width: 100%;
+    max-width: 460px;
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel2) 100%);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 24px 60px rgba(0,0,0,.45);
+    overflow: hidden;
+  }
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 18px 22px;
+    border-bottom: 1px solid var(--border);
+  }
+  .logo {
+    width: 40px; height: 40px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-dim) 100%);
+    display: flex; align-items: center; justify-content: center;
+    flex: 0 0 auto;
+  }
+  .logo svg { width: 24px; height: 24px; fill: #fff; }
+  .head h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+  .head p { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+  .body { padding: 22px; }
+  .status-line {
+    display: flex; align-items: center; gap: 10px;
+    font-size: 13.5px; color: var(--muted);
+    margin-bottom: 18px;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 4px rgba(37,211,102,.15); }
+  .dot.wait { background: var(--warn); box-shadow: 0 0 0 4px rgba(245,166,35,.15); }
+  .dot.err { background: var(--danger); box-shadow: 0 0 0 4px rgba(255,107,107,.15); }
+  .qr-wrap {
+    background: #fff;
+    border-radius: 12px;
+    padding: 18px;
+    display: flex; align-items: center; justify-content: center;
+    min-height: 260px;
+    margin-bottom: 18px;
+  }
+  .qr-wrap canvas, .qr-wrap img { display: block; width: 240px; height: 240px; }
+  .qr-placeholder {
+    color: #6b7280; font-size: 13.5px; text-align: center; padding: 20px;
+  }
+  .qr-placeholder .big { font-size: 40px; margin-bottom: 8px; opacity: .5; }
+  .me {
+    font-family: var(--mono); font-size: 13px; color: var(--fg);
+    background: rgba(37,211,102,.10);
+    border: 1px solid rgba(37,211,102,.25);
+    border-radius: 9px; padding: 9px 12px; margin-bottom: 18px;
+    word-break: break-all;
+  }
+  .me b { color: var(--accent); font-weight: 600; }
+  .steps { list-style: none; padding: 0; margin: 0 0 20px; }
+  .steps li {
+    display: flex; gap: 10px; align-items: flex-start;
+    font-size: 13px; color: var(--muted); margin-bottom: 9px;
+  }
+  .steps .n {
+    flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--panel); border: 1px solid var(--border);
+    color: var(--fg); font-size: 11px; font-weight: 600;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .btn {
+    width: 100%;
+    appearance: none; border: 0; cursor: pointer;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-dim) 100%);
+    color: #06210f; font-weight: 650; font-size: 14.5px;
+    padding: 13px 16px; border-radius: 11px;
+    transition: transform .05s ease, filter .15s ease;
+  }
+  .btn:hover { filter: brightness(1.05); }
+  .btn:active { transform: translateY(1px); }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn.ghost {
+    background: transparent; color: var(--fg);
+    border: 1px solid var(--border); font-weight: 550;
+  }
+  .btn.ghost:hover { background: rgba(255,255,255,.04); filter: none; }
+  .row { display: flex; gap: 10px; }
+  .row .btn { flex: 1; }
+  .foot {
+    padding: 14px 22px; border-top: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted); text-align: center;
+  }
+  .foot a { color: var(--accent); text-decoration: none; }
+  .err-box {
+    background: rgba(255,107,107,.10); border: 1px solid rgba(255,107,107,.3);
+    color: #ffb4b4; border-radius: 9px; padding: 10px 12px;
+    font-size: 13px; margin-bottom: 16px; word-break: break-word;
+  }
+  .hidden { display: none !important; }
+  .spin {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.25); border-top-color: #fff;
+    display: inline-block; animation: spin .7s linear infinite; vertical-align: -3px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <div class="logo">
+        <svg viewBox="0 0 24 24"><path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2 22l5.25-1.38c1.45.79 3.08 1.21 4.79 1.21 5.46 0 9.91-4.45 9.91-9.91C21.95 6.45 17.5 2 12.04 2zm0 18.02c-1.53 0-3.03-.41-4.34-1.18l-.31-.18-3.12.82.83-3.04-.2-.31a8.2 8.2 0 0 1-1.26-4.38c0-4.54 3.7-8.24 8.24-8.24 4.54 0 8.24 3.7 8.24 8.24s-3.7 8.27-8.24 8.27zm4.52-6.16c-.25-.12-1.47-.72-1.69-.81-.23-.08-.39-.12-.56.13-.16.25-.64.8-.79.97-.14.16-.29.18-.54.06-.25-.12-1.05-.39-1.99-1.23-.74-.66-1.23-1.47-1.38-1.72-.14-.25-.02-.38.11-.51.11-.11.25-.29.37-.43.13-.14.17-.25.25-.41.08-.16.04-.31-.02-.43-.06-.12-.56-1.34-.76-1.84-.2-.48-.41-.42-.56-.43h-.48c-.16 0-.43.06-.66.31-.22.25-.86.85-.86 2.07 0 1.22.89 2.4 1.01 2.56.12.16 1.75 2.67 4.23 3.74.59.26 1.05.41 1.41.52.59.19 1.13.16 1.56.1.48-.07 1.47-.6 1.67-1.18.21-.58.21-1.07.14-1.18-.06-.11-.22-.17-.47-.29z"/></svg>
+      </div>
+      <div>
+        <h1>Link WhatsApp</h1>
+        <p>Connect your number to Carrier</p>
+      </div>
+    </div>
+
+    <div class="body">
+      <div class="status-line">
+        <span class="dot" id="dot"></span>
+        <span id="status-text">Checking status…</span>
+      </div>
+
+      <div class="err-box hidden" id="err"></div>
+
+      <!-- Logged-in state -->
+      <div id="logged-in" class="hidden">
+        <div class="me" id="me"></div>
+        <div class="row">
+          <button class="btn ghost" id="btn-logout">Log out</button>
+        </div>
+      </div>
+
+      <!-- Not-logged-in state -->
+      <div id="not-logged-in">
+        <div class="qr-wrap" id="qr-wrap">
+          <div class="qr-placeholder" id="qr-placeholder">
+            <div class="big">▦</div>
+            No QR yet — start a login below.
+          </div>
+          <img id="qr" class="hidden" alt="WhatsApp login QR code">
+        </div>
+
+        <ul class="steps" id="steps">
+          <li><span class="n">1</span> On your phone, open <b>WhatsApp → Settings → Linked Devices</b>.</li>
+          <li><span class="n">2</span> Tap <b>Link a Device</b> and scan the QR code above.</li>
+          <li><span class="n">3</span> This page updates automatically once you're linked.</li>
+        </ul>
+
+        <div class="row">
+          <button class="btn" id="btn-login">Start login</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="foot">
+      Carrier · <a href="/" target="_blank">back to the app</a>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const dot = $("dot"), statusText = $("status-text");
+    const errBox = $("err");
+    const loggedIn = $("logged-in"), notLoggedIn = $("not-logged-in");
+    const qrImg = $("qr"), qrPlaceholder = $("qr-placeholder");
+    const btnLogin = $("btn-login"), btnLogout = $("btn-logout");
+    let pollTimer = null;
+    let lastQr = null;
+
+    function setDot(cls) { dot.className = "dot " + cls; }
+    function showErr(msg) { errBox.textContent = msg; errBox.classList.remove("hidden"); }
+    function clearErr() { errBox.classList.add("hidden"); }
+
+    async function api(path, opts) {
+      const r = await fetch(path, opts);
+      if (!r.ok) {
+        let detail = r.status + " " + r.statusText;
+        try { const j = await r.json(); if (j.detail) detail = j.detail; } catch (e) {}
+        throw new Error(detail);
+      }
+      return r.json();
+    }
+
+    function renderQr(dataUri) {
+      if (!dataUri) return;
+      if (lastQr === dataUri) return; // unchanged
+      lastQr = dataUri;
+      // The worker renders the QR server-side as a data: URI image.
+      qrImg.src = dataUri;
+      qrPlaceholder.classList.add("hidden");
+      qrImg.classList.remove("hidden");
+    }
+
+    function applyStatus(s) {
+      clearErr();
+      if (s.logged_in) {
+        setDot("ok");
+        statusText.textContent = "Linked and connected";
+        loggedIn.classList.remove("hidden");
+        notLoggedIn.classList.add("hidden");
+        $("me").innerHTML = "Linked as <b>" + (s.me || "unknown") + "</b>";
+        stopPoll();
+        return;
+      }
+      // not logged in
+      loggedIn.classList.add("hidden");
+      notLoggedIn.classList.remove("hidden");
+      if (s.qr_data_uri) {
+        setDot("wait");
+        statusText.textContent = "Waiting for you to scan the QR…";
+        renderQr(s.qr_data_uri);
+        btnLogin.disabled = true;
+        btnLogin.innerHTML = '<span class="spin"></span> Waiting for scan…';
+      } else {
+        setDot("");
+        statusText.textContent = "Not linked yet";
+        btnLogin.disabled = false;
+        btnLogin.textContent = "Start login";
+      }
+      if (s.relogin_needed) {
+        setDot("err");
+        statusText.textContent = "Previous link is gone — scan a fresh QR to re-link";
+        btnLogin.disabled = false;
+        btnLogin.textContent = "Start fresh login (re-link)";
+      }
+      if (s.last_error) showErr(s.last_error);
+    }
+
+    function startPoll() {
+      stopPoll();
+      const tick = async () => {
+        try {
+          const s = await api("/api/whatsapp/status");
+          applyStatus(s);
+          if (s.logged_in) { stopPoll(); return; }
+        } catch (e) {
+          setDot("err");
+          statusText.textContent = "Worker unreachable";
+          showErr(e.message);
+        }
+        pollTimer = setTimeout(tick, 2500);
+      };
+      tick();
+    }
+    function stopPoll() { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+
+    btnLogin.addEventListener("click", async () => {
+      clearErr();
+      btnLogin.disabled = true;
+      btnLogin.innerHTML = '<span class="spin"></span> Starting…';
+      try {
+        const r = await api("/api/whatsapp/login", { method: "POST" });
+        lastQr = null;
+        if (r.qr_data_uri) {
+          renderQr(r.qr_data_uri);
+          setDot("wait");
+          statusText.textContent = "Waiting for you to scan the QR…";
+        } else {
+          statusText.textContent = "QR not available yet — retrying…";
+        }
+        startPoll();
+      } catch (e) {
+        showErr(e.message);
+        btnLogin.disabled = false;
+        btnLogin.textContent = "Start login";
+      }
+    });
+
+    btnLogout.addEventListener("click", async () => {
+      btnLogout.disabled = true;
+      try {
+        await api("/api/whatsapp/logout", { method: "POST" });
+        lastQr = null;
+        qrImg.classList.add("hidden");
+        qrPlaceholder.classList.remove("hidden");
+        applyStatus({ logged_in: false });
+      } catch (e) {
+        showErr(e.message);
+      } finally {
+        btnLogout.disabled = false;
+      }
+    });
+
+    // initial load
+    startPoll();
+  </script>
+</body>
+</html>

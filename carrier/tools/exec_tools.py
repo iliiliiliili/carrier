@@ -8,7 +8,10 @@ REPLs and interactive CLIs that must stay alive across tool calls.
 
 from __future__ import annotations
 
+import asyncio
+
 from ..core.permissions import Risk
+from ..core.remote import RemoteError, active_remote, ssh_argv
 from ..exec.runner import ExecutionRunner
 from .base import Tool, ToolContext, ToolResult
 
@@ -17,6 +20,45 @@ def _runner(ctx: ToolContext) -> ExecutionRunner:
     if ctx.runner is None:
         raise RuntimeError("no execution runner attached")
     return ctx.runner
+
+
+def _remote_ctx(ctx: ToolContext):
+    """(RemoteConfig, remote_workspace) for a remote project, else (None, None)."""
+    rc = active_remote(ctx.project)
+    if rc is None:
+        return None, None
+    return rc, (rc.remote_workspace or ctx.project.workspace)
+
+
+def _shq(s: str) -> str:
+    import shlex
+    return shlex.quote(str(s))
+
+
+async def _ssh_run(ctx: ToolContext, command: str, cwd: str | None,
+                   timeout: float) -> dict:
+    """Run a command on the remote host via ssh. Returns a run-shaped dict."""
+    rc, rws = _remote_ctx(ctx)
+    cwd_abs = cwd or rws
+    argv = ssh_argv(rc, command, cwd_abs)
+    t0 = asyncio.get_event_loop().time()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        return {
+            "exit_code": proc.returncode or 0,
+            "stdout": out.decode(errors="replace")[-20000:],
+            "stderr": err.decode(errors="replace")[-20000:],
+            "timed_out": False, "duration": round(asyncio.get_event_loop().time() - t0, 2),
+            "profile": "ssh", "remote": True,
+        }
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return {"exit_code": 124, "stdout": "", "stderr": "timed out",
+                "timed_out": True, "duration": round(timeout, 2),
+                "profile": "ssh", "remote": True}
 
 
 async def bg_run(args: dict, ctx: ToolContext) -> ToolResult:
@@ -28,6 +70,29 @@ async def bg_run(args: dict, ctx: ToolContext) -> ToolResult:
     suites, installs, training, downloads, servers you want to smoke-test —
     anything expected to take longer than ~30s.
     """
+    # Remote project: launch the command on the remote host over ssh in the
+    # background (the ssh process is the background task).
+    if active_remote(ctx.project) is not None:
+        rc, rws = _remote_ctx(ctx)
+        argv = ssh_argv(rc, args["command"], args.get("cwd") or rws)
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        import uuid
+        bid = uuid.uuid4().hex[:8]
+        r = _runner(ctx)
+        from ..exec.runner import BgTask
+        import time
+        task = BgTask(bid=bid, command=args["command"], execution="ssh",
+                      profile="ssh", session_id=ctx.session_id,
+                      started_at=time.time(), proc=proc)
+        r._bg[bid] = task
+        asyncio.get_running_loop().create_task(r._watch_bg(bid), name=f"bgwatch-{bid}")
+        return ToolResult.success({
+            "background_id": bid, "command": args["command"], "state": "running",
+            "note": ("started on the REMOTE host over ssh — you will get a signal "
+                     "when it finishes. Keep working; check with bg_status / read "
+                     "with bg_output. Kill early with bg_kill if no longer needed."),
+        })
     r = _runner(ctx)
     profile = args.get("profile", "compute")
     res = await r.start_bg(
@@ -90,6 +155,13 @@ async def bg_list(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def run(args: dict, ctx: ToolContext) -> ToolResult:
+    # Remote project: run the command on the remote host over ssh.
+    if active_remote(ctx.project) is not None:
+        out = await _ssh_run(ctx, args["command"], args.get("cwd"),
+                             args.get("timeout", 120.0))
+        out["note"] = ("ran on the REMOTE host over ssh (project remote). "
+                       "File tools also operate on the remote host.")
+        return ToolResult.success(out)
     r = _runner(ctx)
     profile = args.get("profile", "compute")
     res = await r.run(
@@ -112,6 +184,18 @@ async def run(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def terminal_start(args: dict, ctx: ToolContext) -> ToolResult:
+    # Remote project: start the persistent terminal over ssh.
+    if active_remote(ctx.project) is not None:
+        rc, rws = _remote_ctx(ctx)
+        argv = ssh_argv(rc, args["command"], args.get("cwd") or rws)
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE)
+        import uuid
+        bid = uuid.uuid4().hex[:8]
+        r = _runner(ctx)
+        r._background[bid] = proc
+        return ToolResult.success({"terminal_id": bid, "remote": True})
     r = _runner(ctx)
     bid = await r.start_background(ctx.project, args["command"],
                                    args.get("execution", "sandbox"),
@@ -153,6 +237,42 @@ async def exec_code(args: dict, ctx: ToolContext) -> ToolResult:
     bin_ = _LANG_BIN[lang]
     profile = args.get("profile", "compute")
     execution = args.get("execution", "sandbox")
+
+    # Remote project: pipe the program to the interpreter over ssh (stdin is
+    # forwarded through the ssh channel). No sandbox/node restriction applies —
+    # the remote host runs whatever it has installed.
+    if active_remote(ctx.project) is not None:
+        rc, rws = _remote_ctx(ctx)
+        argv = [bin_, "-"]
+        if args.get("args"):
+            argv += [str(a) for a in args["args"]]
+        cwd_abs = args.get("cwd") or rws
+        full = " ".join(_shq(a) for a in argv)
+        timeout = args.get("timeout", 300.0)
+        t0 = asyncio.get_event_loop().time()
+        ssh_args = ssh_argv(rc, full, cwd_abs)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *ssh_args, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.PIPE)
+            out, err = await asyncio.wait_for(
+                proc.communicate(code.encode()), timeout)
+            res_out = {"language": lang, "execution": "ssh", "code": code,
+                       "exit_code": proc.returncode or 0,
+                       "stdout": out.decode(errors="replace")[-20000:],
+                       "stderr": err.decode(errors="replace")[-20000:],
+                       "timed_out": False,
+                       "duration": round(asyncio.get_event_loop().time() - t0, 2),
+                       "profile": "ssh", "remote": True}
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            res_out = {"language": lang, "execution": "ssh", "code": code,
+                       "exit_code": 124, "stdout": "", "stderr": "timed out",
+                       "timed_out": True, "duration": round(timeout, 2),
+                       "profile": "ssh", "remote": True}
+        return ToolResult.success(res_out)
+
     if lang in ("nodejs", "node") and execution == "sandbox":
         return ToolResult.failure(
             "the sandbox image has python3 but not node. Re-run with "

@@ -148,7 +148,7 @@ def test_permission_gate_pauses_and_continues():
     # then allows once the runner's _apply_answer has registered the grant.
     class _Registry:
         def __init__(self): self.saw = 0
-        def schemas(self): return []
+        def schemas(self, self_dev: bool = False): return []
         async def dispatch(self, name, args, ctx):
             self.saw += 1
             if not perm.has_grant("sandbox:web", Risk.EXEC):
@@ -356,10 +356,11 @@ def test_stop_cancels_run():
                 if not runner._running[sid].done():
                     break
                 await asyncio.sleep(0.005)
+            task = runner._running[sid]  # capture before stop() removes it
             assert runner.stop(sid) is True
             await asyncio.sleep(0.05)
             # the task was cancelled (and unblocked from its gate)
-            assert runner._running[sid].cancelled()
+            assert task.cancelled()
         asyncio.run(go())
 
 

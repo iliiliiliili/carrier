@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS triggers (
     spec TEXT,
     enabled INTEGER DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS kv (
+    project_id TEXT, key TEXT, value TEXT,
+    PRIMARY KEY (project_id, key)
+);
 """
 
 
@@ -54,6 +58,36 @@ class StateStore:
         self._conn = sqlite3.connect(str(path))
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+
+    # -- generic per-project key/value (counters, flags) ---------------------
+    def get_kv(self, key: str, default: str = "") -> str:
+        row = self._conn.execute(
+            "SELECT value FROM kv WHERE project_id='__global__' AND key=?",
+            (key,)).fetchone()
+        return row[0] if row is not None else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT INTO kv (project_id, key, value) VALUES ('__global__', ?, ?) "
+            "ON CONFLICT(project_id, key) DO UPDATE SET value=excluded.value",
+            (key, str(value)))
+        self._conn.commit()
+
+    # -- consecutive-degeneration (loop) counter ------------------------------
+    _LOOP_KEY = "loop_strikes"
+
+    def loop_strikes(self) -> int:
+        try:
+            return int(self.get_kv(self._LOOP_KEY, "0") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def inc_loop_strikes(self) -> int:
+        self.set_kv(self._LOOP_KEY, str(self.loop_strikes() + 1))
+        return self.loop_strikes()
+
+    def reset_loop_strikes(self) -> None:
+        self.set_kv(self._LOOP_KEY, "0")
 
     # -- signals --------------------------------------------------------------
     def log_signal(self, signal: dict[str, Any]) -> None:

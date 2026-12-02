@@ -19,7 +19,8 @@
         <select id="project" title="Switch project" aria-label="project"></select>
       </label>
       <button id="new-chat" class="ghost" title="Start a new chat">＋</button>
-      <button id="settings" class="ghost" title="Settings — projects, git, devices, tokens, doctor, service">⚙</button>
+      <button id="whatsapp" class="ghost" title="WhatsApp — link / status" style="font-size:16px;line-height:1">📱</button>
+      <button id="settings" class="ghost" title="Settings — projects, changes, devices, tokens, doctor, service">⚙</button>
     </div>
     <div class="topbar-actions">
       <span class="conn" id="conn" title="SSE connection">offline</span>
@@ -28,6 +29,7 @@
   </header>
 
   <div class="layout" id="layout">
+    <div class="sidebar-resize" id="sidebar-resize" title="Drag to resize the chats bar" role="separator" aria-orientation="vertical" aria-label="Resize chats bar"></div>
     <!-- ── sidebar: chats ─────────────────────────────────────────────── -->
     <aside class="sidebar">
       <div class="sidebar-head">
@@ -35,10 +37,30 @@
         <button id="refresh-chats" class="ghost" title="Refresh chat list">⟳</button>
       </div>
       <ul id="chats" class="chat-list"></ul>
+      <div class="agents" id="agents" hidden>
+        <div class="agents-head">
+          <span class="agents-dot" aria-hidden="true"></span>
+          <span>Working</span>
+          <span class="agents-count" id="agents-count"></span>
+        </div>
+        <ul id="agents-list" class="agents-list"></ul>
+      </div>
     </aside>
 
     <!-- ── main: thread + progress + composer ─────────────────────────── -->
     <main class="main">
+      <!-- ── todo list (main area, collapsed by default) ── -->
+      <section id="todo" class="todo" hidden>
+        <button id="todo-toggle" class="todo-toggle" type="button"
+                title="Show / hide the todo list" aria-expanded="false">
+          <span class="todo-caret">▸</span>
+          <span class="todo-icon">☑</span>
+          <span class="todo-label">Todo</span>
+          <span class="todo-count" id="todo-count">0/0</span>
+        </button>
+        <ul id="todo-list" class="todo-list" hidden></ul>
+      </section>
+
       <section id="thread" class="thread" aria-live="polite"></section>
 
       <section id="progress" class="progress" hidden>
@@ -48,6 +70,7 @@
           <span class="progress-count" id="progress-count"></span>
           <span class="progress-controls">
             <button id="continue-run" class="pill" type="button" title="Nudge the run to continue">Continue</button>
+            <button id="collapse-steps" class="ghost" type="button" title="Collapse the completed tool-call chain into a summary">▣ collapse</button>
             <button id="pause-run" class="ghost" type="button" title="Pause at the next step">⏸ pause</button>
             <button id="resume-run" class="ghost" type="button" title="Resume the paused run" hidden>▶ resume</button>
             <button id="cancel-run" class="ghost cancel" type="button" title="Stop the run">⏹ stop</button>
@@ -57,11 +80,15 @@
       </section>
 
       <form id="composer" class="composer">
+        <button id="jump-latest" class="jump-latest" type="button"
+                title="Jump to the latest messages" hidden>&#8595;</button>
+        <div id="composer-attachments" class="composer-attachments" hidden></div>
         <div class="composer-inputs">
           <input id="composer-steer" class="steer-input" type="text"
                  placeholder="Steer the running session… (optional)" hidden />
           <textarea id="composer-input" rows="1"
-                    placeholder="Describe what to build"></textarea>
+                    placeholder="Describe what to build (paste an image to attach it)"></textarea>
+          <input id="composer-file" type="file" accept="image/*" multiple hidden />
         </div>
         <div class="composer-foot">
           <span class="model-line" title="Model in use">
@@ -75,15 +102,18 @@
             <option value="cautious">cautious — confirm every write/net/exec, even previously granted</option>
             <option value="autonomous">autonomous — no mid-run prompts, blocked if ungranted</option>
             <option value="proactive">proactive — autonomous + asks for all needed permissions up front</option>
+<option value="auto-propose">auto-propose — autonomous + proposes toolset changes when a tool fails or is missing</option>
           </select>
           <span class="caps" id="caps" title="Capability groups — hover for details"></span>
-          <span id="git-pending" class="git-pending" hidden title="Uncommitted changes — click the count to see the diff">
-            <span id="git-pending-count" class="git-pending-count click" title="Show changed files &amp; diff"></span>
-            <button type="button" id="git-accept" class="gp-btn gp-accept" title="Commit all pending changes (keep)">keep</button>
-            <button type="button" id="git-reject" class="gp-btn gp-reject" title="Discard all uncommitted changes">reject</button>
-            <button type="button" id="git-undo" class="gp-btn" title="Undo the last accept (reset one commit)">undo</button>
+          <span id="changes-pending" class="changes-pending" hidden title="Pending changes — click the count to see the diff">
+            <span id="changes-pending-count" class="changes-pending-count click" title="Show changed files &amp; diff"></span>
+            <button type="button" id="changes-keep" class="gp-btn gp-accept" title="Keep all pending changes (accept the model's edits)">keep</button>
+            <button type="button" id="changes-reject" class="gp-btn gp-reject" title="Reject all pending changes (restore the model's edits)">reject</button>
+            <button type="button" id="changes-undo" class="gp-btn" title="Undo the last keep (restore the pre-keep state)">undo</button>
           </span>
           <span class="model-tokens" id="model-tokens" hidden></span>
+          <button type="button" id="copy-last" class="ghost" title="Copy the last assistant response as the original markdown">&#128203; copy last</button>
+          <button type="button" id="composer-attach" class="ghost" title="Attach an image (or paste one)">🖼</button>
           <button type="submit" id="composer-send" title="Send">Send</button>
         </div>
       </form>
@@ -117,9 +147,9 @@
         <strong>Changes</strong>
         <span id="diff-proj" class="diff-proj muted"></span>
         <span class="diff-spacer"></span>
-        <button type="button" id="diff-keep" class="gp-btn gp-accept" title="Commit all pending changes (keep)">keep</button>
-        <button type="button" id="diff-reject" class="gp-btn gp-reject" title="Discard all uncommitted changes">reject</button>
-        <button type="button" id="diff-undo" class="gp-btn" title="Undo the last accept">undo</button>
+        <button type="button" id="diff-keep" class="gp-btn gp-accept" title="Keep all pending changes">keep</button>
+        <button type="button" id="diff-reject" class="gp-btn gp-reject" title="Reject all pending changes (restore the model's edits)">reject</button>
+        <button type="button" id="diff-undo" class="gp-btn" title="Undo the last keep (restore the pre-keep state)">undo</button>
         <button id="diff-close" class="ghost" title="Close">✕</button>
       </div>
       <div class="diff-body">
@@ -136,7 +166,7 @@
         <strong>Settings</strong>
         <span class="modal-tabs" id="modal-tabs">
           <button data-tab="projects" class="on">Projects</button>
-          <button data-tab="git">Git</button>
+          <button data-tab="changes">Changes</button>
           <button data-tab="devices">Devices</button>
           <button data-tab="tokens">Tokens</button>
           <button data-tab="doctor">Doctor</button>
@@ -146,6 +176,12 @@
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>
+  </div>
+
+  <!-- ── image lightbox: click any attached image to view full size ── -->
+  <div id="lightbox" class="lightbox" hidden>
+    <button id="lightbox-close" class="lightbox-close ghost" title="Close (Esc)">&#10005;</button>
+    <img id="lightbox-img" alt="" />
   </div>
 
   <script src="/static/app.js"></script>

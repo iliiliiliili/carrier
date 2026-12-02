@@ -22,11 +22,25 @@ import typer
 app = typer.Typer(help="carrier — LLM orchestrator for your work projects")
 project_app = typer.Typer(help="project management")
 device_app = typer.Typer(help="device management")
+whatsapp_app = typer.Typer(help="WhatsApp channel — status, login, send, configure")
 setup_app = typer.Typer(help="carrier setup — bare runs the interactive wizard; "
                             "subcommands configure specific parts (e.g. 'web')")
 app.add_typer(project_app, name="project")
 app.add_typer(device_app, name="device")
+app.add_typer(whatsapp_app, name="whatsapp")
 app.add_typer(setup_app, name="setup")
+
+
+@app.callback()
+def _main() -> None:
+    """carrier — LLM orchestrator for your work projects."""
+    # One-time migration of legacy uuid project ids to name-based ids
+    # (demo, demo-1, ...). Idempotent — a no-op once every project is flagged.
+    try:
+        from .projects.manager import migrate_project_ids
+        migrate_project_ids()
+    except Exception:
+        pass  # best-effort; never block the CLI on a migration hiccup
 
 
 def _load_state():
@@ -137,13 +151,13 @@ def setup(ctx: typer.Context, skip_project: bool = False):
         ws = os.path.abspath(os.path.expanduser(ws))
         typer.echo(f"  → project '{name}' → workspace {ws}")
         lang = typer.prompt("Language (python|nodejs|web|hardware)", default="python").strip()
-        mode = typer.prompt("Default mode (directed|semi-auto|autonomous)",
-                            default="directed").strip()
+        mode = typer.prompt("Default mode (directed|semi-auto|autonomous|proactive|auto-propose)",
+                            default="semi-auto").strip()
         evidence = typer.confirm("Adopt the evidence MCP for this project?", default=True)
         apis = typer.prompt("Allowed APIs (comma-sep)",
                             default="pypi" if lang == "python" else "npm").strip()
         from .api import CreateApp
-        from .projects.accept import GitAccept
+        from .projects.changes import ChangeTracker
         from .projects.create import CreateProjectSpec, ProjectNameTaken, create_project
         CreateApp()  # ensures state dirs exist
         try:
@@ -154,7 +168,7 @@ def setup(ctx: typer.Context, skip_project: bool = False):
         except ProjectNameTaken as e:
             typer.secho(str(e), fg=typer.colors.RED, err=True)
             raise typer.Exit(1)
-        GitAccept(cfg.workspace, cfg.id).init()
+        ChangeTracker.get(cfg.id)
         typer.secho(f"  created project {cfg.id} at {cfg.workspace}", fg=typer.colors.GREEN)
     else:
         typer.echo("\n(skipped project creation)")
@@ -249,7 +263,11 @@ def web(host: str = "127.0.0.1", port: int = 8321):
     """Run the carrier web UI (project picker, chats, live progress, DWW)."""
     import uvicorn
     from .webapp import create_web_app
+    from .core.spinwatch import install as _install_spinwatch
     typer.secho(f"carrier web → http://{host}:{port}", fg=typer.colors.CYAN)
+    # Install the CPU-spin watchdog + faulthandler SIGUSR1 hook so a future
+    # starved event loop self-dumps its Python stack (no sudo / no py-spy).
+    _install_spinwatch()
     uvicorn.run(create_web_app(), host=host, port=port, log_level="info")
 
 
@@ -262,7 +280,7 @@ def _chat_picker(store, proj) -> str | None:
                 fg=typer.colors.BRIGHT_BLACK)
     for i, c in enumerate(chats[:10], 1):
         title = c.get("title") or "(untitled)"
-        typer.echo(f"  {i:>2}. {c['id']}  {c.get('n_turns', 0)} turns  "
+        typer.echo(f"  {i:>2}. {c.get('n_turns', 0)} turns  "
                    f"{time.strftime('%m-%d %H:%M', time.localtime(c.get('updated_at', 0)))}  {title}")
     sel = typer.prompt("chat # or id", default="1").strip()
     if sel.lower() in ("n", "new"):
@@ -280,7 +298,7 @@ def _chat_picker(store, proj) -> str | None:
 def chat(project_id: str,
          text: str = typer.Argument("",
                                    help="Optional first prompt (omit to pick a chat / start fresh)"),
-         mode: str = "directed",
+         mode: str = "semi-auto",
          resume: str = typer.Option("latest", "--resume", "-r",
                                    help="Chat to continue: id, unique prefix, 'latest' (default), or 'new'"),
          one_shot: bool = typer.Option(False, "--one-shot",
@@ -528,12 +546,12 @@ def _render_walk(s: dict) -> None:
 
 
 async def _print_pending(runner, proj):
-    from .projects.accept import GitAccept
-    pending = GitAccept(proj.workspace, proj.id).pending()
+    from .projects.changes import ChangeTracker
+    pending = ChangeTracker.get(proj.id).pending()
     if pending:
         typer.echo("\nPending changes (review, then `carrier project accept`)")
         for p in pending:
-            typer.echo(f"  {p.status}  {p.path}")
+            typer.echo(f"  {p['op']}  {p['path']}")
 
 
 # ── chat management (list / show / delete / title) ──────────────────────────
@@ -578,9 +596,9 @@ def chats_cmd(project_id: str,
                 typer.echo(f"no chats yet for {proj.name}")
                 return
             for i, c in enumerate(allc, 1):
-                typer.echo(f"{i:>2}. {c['id']}  {c['n_turns']} turns  "
+                typer.echo(f"{i:>2}. {c['n_turns']} turns  "
                            f"{time.strftime('%m-%d %H:%M', time.localtime(c.get('updated_at', 0)))}  "
-                           f"{c.get('title') or ''}")
+                           f"{c.get('title') or '(untitled)'}")
             return
         cid = store.resolve(proj.id, chat)
         c = store.get(proj.id, cid)
@@ -601,8 +619,7 @@ def chats_cmd(project_id: str,
 @project_app.command("new")
 def project_new(name: str, workspace: str, language: str = "python",
                 evidence: bool = False, apis: str = "pypi"):
-    from .api import CreateApp
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.create import CreateProjectSpec, ProjectNameTaken, create_project
     try:
         cfg = create_project(CreateProjectSpec(
@@ -611,7 +628,7 @@ def project_new(name: str, workspace: str, language: str = "python",
     except ProjectNameTaken as e:
         typer.secho(str(e), fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    GitAccept(cfg.workspace, cfg.id).init()
+    ChangeTracker.get(cfg.id)
     typer.echo(json.dumps(cfg.to_dict(), indent=2))
 
 
@@ -624,43 +641,47 @@ def project_list():
 
 @project_app.command("pending")
 def project_pending(project_id: str):
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.manager import get as get_project
-    proj = get_project(project_id)
-    for p in GitAccept(proj.workspace, project_id).pending():
-        typer.echo(f"{p.status}  {p.path}")
+    get_project(project_id)
+    for p in ChangeTracker.get(project_id).pending():
+        typer.echo(f"{p['op']}  {p['path']}")
 
 
 @project_app.command("accept")
 def project_accept(project_id: str, message: str = "carrier: accept changes"):
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.manager import get as get_project
-    sha = GitAccept(get_project(project_id).workspace, project_id).accept(message)
-    typer.echo(f"accepted {sha or ''}")
+    get_project(project_id)
+    kid = ChangeTracker.get(project_id).keep(message)
+    typer.echo(f"accepted {kid or ''}")
 
 
 @project_app.command("reject")
 def project_reject(project_id: str):
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.manager import get as get_project
-    GitAccept(get_project(project_id).workspace, project_id).reject()
-    typer.echo("rejected (worktree restored)")
+    get_project(project_id)
+    n = ChangeTracker.get(project_id).reject()
+    typer.echo(f"rejected ({n} file(s) restored)")
 
 
 @project_app.command("undo")
 def project_undo(project_id: str):
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.manager import get as get_project
-    sha = GitAccept(get_project(project_id).workspace, project_id).undo_last_accept()
-    typer.echo(f"undone -> {sha or ''}")
+    get_project(project_id)
+    kid = ChangeTracker.get(project_id).undo_last_keep()
+    typer.echo(f"undone -> {kid or ''}")
 
 
 @project_app.command("history")
 def project_history(project_id: str, limit: int = 20):
-    from .projects.accept import GitAccept
+    from .projects.changes import ChangeTracker
     from .projects.manager import get as get_project
-    for c in GitAccept(get_project(project_id).workspace, project_id).history(limit):
-        typer.echo(f"{c.sha}  {c.date}  {c.subject}")
+    get_project(project_id)
+    for c in ChangeTracker.get(project_id).history(limit):
+        typer.echo(f"{c['id']}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(c['timestamp']))}  {c['message']}")
 
 
 @device_app.command("register")
@@ -689,6 +710,105 @@ def doctor():
     typer.echo(f"projects: {len(all_projects())}")
     for d in device_mod.all_devices():
         typer.echo(f"device {d.id}: status={d.status} models={d.models} kv={d.kv_backend}")
+
+
+# ── WhatsApp channel ─────────────────────────────────────────────────────────
+def _wa_supervisor():
+    """A WorkerSupervisor with the whatsapp worker registered (CLI one-shot)."""
+    import os
+    from .workers.supervisor import WorkerSpec, WorkerSupervisor
+    from .core.config import GlobalConfig
+    cfg = GlobalConfig.load()
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    node = os.environ.get("NODE", "node")
+    workers = WorkerSupervisor()
+    workers.register(WorkerSpec(
+        kind="whatsapp",
+        command=[node, f"{base}/workers/whatsapp/worker.js"],
+        lifecycle="long-lived",
+        env={"CARRIER_CORE_URL": f"http://{cfg.listen_host}:{cfg.listen_port}"}))
+    return workers, cfg
+
+
+@whatsapp_app.command("status")
+def wa_status():
+    """Show whether the WhatsApp worker is logged in (and which number)."""
+    import json as _json
+    workers, _ = _wa_supervisor()
+    try:
+        out = workers.call("whatsapp", "status", {})
+        typer.echo(_json.dumps(out, indent=2))
+    except Exception as e:
+        typer.secho(str(e), fg=typer.colors.RED)
+
+
+@whatsapp_app.command("login")
+def wa_login():
+    """Start a QR login. Scan the printed QR with your (spare) phone."""
+    workers, _ = _wa_supervisor()
+    try:
+        out = workers.call("whatsapp", "login", {})
+        typer.secho(out.get("note", "login started"), fg=typer.colors.CYAN)
+        if out.get("qr"):
+            typer.echo("\nScan this QR with WhatsApp (Linked Devices):\n")
+            typer.echo(out["qr"])
+        typer.echo("\nWaiting for scan… (the worker keeps running; check `carrier whatsapp status`)")
+    except Exception as e:
+        typer.secho(str(e), fg=typer.colors.RED)
+
+
+@whatsapp_app.command("send")
+def wa_send(to: str, text: str):
+    """Send a WhatsApp message to a number (e.g. +15551234567)."""
+    workers, _ = _wa_supervisor()
+    try:
+        out = workers.call("whatsapp", "send", {"to": to, "text": text})
+        typer.secho(f"sent to {to}", fg=typer.colors.GREEN)
+    except Exception as e:
+        typer.secho(str(e), fg=typer.colors.RED)
+
+
+@whatsapp_app.command("logout")
+def wa_logout():
+    """Log out and wipe the stored WhatsApp session."""
+    workers, _ = _wa_supervisor()
+    try:
+        workers.call("whatsapp", "logout", {})
+        typer.secho("logged out; auth state cleared", fg=typer.colors.GREEN)
+    except Exception as e:
+        typer.secho(str(e), fg=typer.colors.RED)
+
+
+@whatsapp_app.command("configure")
+def wa_configure(
+        enabled: bool = typer.Option(True, "--enabled/--disabled"),
+        target: str = typer.Option("", "--target", "-t",
+                                   help="your (spare) WhatsApp number, e.g. +15551234567"),
+        project_id: str = typer.Option("", "--project", "-p",
+                                       help="project id that inbound messages become tasks for"),
+        password: str = typer.Option("", "--password",
+                                     help="access password unknown senders must include to talk to carrier")):
+    """Write the whatsapp block to ~/.carrier/config.yaml (preserves other keys)."""
+    import yaml
+    from .core.config import carrier_home
+    home = carrier_home()
+    path = home / "config.yaml"
+    data = yaml.safe_load(path.read_text()) if path.exists() else {}
+    data["whatsapp"] = {
+        "enabled": enabled,
+        "target": target,
+        "project_id": project_id or None,
+        "password": password or None,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))
+    typer.secho(f"wrote {path}", fg=typer.colors.GREEN)
+    typer.echo("  whatsapp:")
+    typer.echo(f"    enabled: {enabled}")
+    typer.echo(f"    target: {target or '(unset)'}")
+    typer.echo(f"    project_id: {project_id or '(unset)'}")
+    typer.echo(f"    password: {'(set)' if password else '(unset)'}")
+    typer.echo("\nRestart the web app / `carrier serve` to apply, then `carrier whatsapp login`.")
 
 
 if __name__ == "__main__":

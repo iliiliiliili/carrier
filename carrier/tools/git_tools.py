@@ -7,9 +7,11 @@ user-requested allow-all override registered in the permission registry).
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 
 from ..core.permissions import Risk
+from ..core.remote import active_remote
 from .base import Tool, ToolContext, ToolResult
 
 
@@ -18,6 +20,20 @@ _GIT_TIMEOUT = 300  # seconds
 
 
 def _git(ctx: ToolContext, *args: str, check: bool = True) -> str:
+    # Remote project: run git on the remote host (the repo lives there).
+    if active_remote(ctx.project) is not None:
+        from ..core.remote import RemoteTransport, RemoteError
+        rc = active_remote(ctx.project)
+        t = RemoteTransport(rc)
+        ws = rc.remote_workspace or ctx.project.workspace
+        cmd = " ".join(["git", "-C", ws] + [shlex.quote(a) for a in args])
+        try:
+            cp = t._ssh(cmd)
+        except RemoteError as e:
+            if check:
+                raise RuntimeError(str(e))
+            return ""
+        return cp.stdout.decode(errors="replace")
     try:
         r = subprocess.run(["git", "-C", ctx.project.workspace, *args],
                            capture_output=True, text=True, check=check,

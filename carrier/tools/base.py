@@ -39,7 +39,8 @@ class ToolContext:
     ask: Callable[[dict], Any] | None = None   # raises interrupt; returns answer
     workers: Any = None              # WorkerSupervisor
     runner: Any = None               # ExecutionRunner
-    evidence: Any = None             # RunnerMcp (evidence-MCP bridge), if adopted
+    evidence: Any = None             # ProjectEvidence (in-process evidence toolset), if adopted
+    agent: Any = None                # AgentRunner (self) — for self-dev run inspection
 
 
 class ToolGate(Exception):
@@ -82,6 +83,7 @@ class Tool:
     parameters: dict[str, Any]       # JSON schema
     handler: Callable[[dict, ToolContext], ToolResult]
     risk: Risk = Risk.READ
+    selfdev: bool = False            # True = only visible/dispatchable on self_dev projects
 
     def to_llm(self) -> dict[str, Any]:
         return {
@@ -111,21 +113,62 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return list(self._tools)
 
-    def schemas(self) -> list[dict[str, Any]]:
-        return [t.to_llm() for t in self._tools.values()]
+    def schemas(self, self_dev: bool = False) -> list[dict[str, Any]]:
+        """Tool schemas for the LLM.
+
+        When ``self_dev`` is False (the default), tools flagged
+        ``selfdev=True`` are EXCLUDED so the model never even sees them.
+        """
+        return [t.to_llm() for t in self._tools.values()
+                if self_dev or not t.selfdev]
 
     # -- dispatch with the permission gate -------------------------------------
     async def dispatch(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         tool = self.get(name)
-        target = _infer_target(name, args, ctx.project.workspace)
+        # Self-dev tools are hard-blocked on non-self_dev projects (belt +
+        # braces in case the model hallucinates a call to a hidden tool).
+        if tool.selfdev and not getattr(ctx.project, "self_dev", False):
+            raise ToolBlocked(name, "self-dev tool — requires a self_dev project")
+        from ..core.remote import active_remote
+        rc = active_remote(ctx.project)
+        remote = rc is not None
+        # A remote project is treated EXACTLY like a local one: the remote
+        # workspace is the "project home" (free writes inside, grant-gated
+        # outside) and exec uses per-host scopes (``ssh:compute``, …).
+        eff_dir = (rc.remote_workspace or ctx.project.workspace) if remote else ctx.project.workspace
+        target = _infer_target(name, args, eff_dir)
+        risk = tool.risk
+        if remote:
+            # Over SSH there is NO sandbox — every command runs directly on the
+            # remote host. So ALL remote command execution is gated like local
+            # unsandboxed exec (``local-exec``): a single ``ssh-local`` scope,
+            # ask-once-then-allow. File ops are gated by path (the remote
+            # workspace is the project home). This is honest about the blast
+            # radius and avoids "one permission = everything auto".
+            if risk in (Risk.EXEC, Risk.EXEC_LOCAL):
+                target = "ssh-local"
+                risk = Risk.EXEC
+        # The per-run scratch dir lives OUTSIDE the project workspace
+        # (carrier_home()/scratch/<project.id>/...). Reading the agent's own
+        # scratch results must stay free, so exempt that prefix from the
+        # "read outside project requires permission" gate.
+        free_read: list[str] = []
+        try:
+            from ..core.config import carrier_home
+            free_read = [str(carrier_home() / "scratch" / ctx.project.id)]
+        except Exception:
+            free_read = []
         decision = decide(
-            ctx.mode, tool.risk,
+            ctx.mode, risk,
             target=target,
-            project_dir=ctx.project.workspace,
+            project_dir=eff_dir,
             declared_surface=ctx.project.surface_paths,
             allowlist=ctx.project.allowed_apis,
             registry=ctx.registry,
             allow_sandbox_exec=bool(getattr(ctx.project, "allow_sandbox_exec", True)),
+            remote=remote,
+            remote_workspace=eff_dir,
+            free_read_prefixes=free_read,
         )
         if decision == Decision.ALLOW:
             result = tool.handler(args, ctx)
@@ -133,7 +176,15 @@ class ToolRegistry:
                 result = await result
             return result
         if decision == Decision.CONFIRM:
-            raise ToolGate(name, _gate_question(tool, args, target))
+            # Remote uses the SAME scope logic as local: exec is the
+            # ``ssh-local`` scope, write/delete are per-path. "Yes" registers a
+            # scoped grant (ask-once-then-allow), "No" a denial.
+            q = _gate_question(tool, args, target)
+            # Keep the grant's risk consistent with the normalized decision risk
+            # (remote exec is gated as Risk.EXEC under the ``ssh-local`` scope).
+            if risk != tool.risk:
+                q["risk"] = risk.value
+            raise ToolGate(name, q)
         raise ToolBlocked(name, _block_reason(tool, args, target))
 
     def dispatch_sync(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -161,13 +212,18 @@ def _infer_target(name: str, args: dict[str, Any], project_dir: str | None = Non
     _provider_hosts = {
         "web_search": "duckduckgo.com",
         "paper_search": "api.openalex.org",
+        # whatsapp_send: a fixed grantable scope so the inline gate can
+        # register a real net grant (otherwise target=None -> _apply_answer
+        # records nothing on "Yes" -> re-dispatch re-raises ToolGate ->
+        # "user declined to allow 'whatsapp_send'").
+        "whatsapp_send": "whatsapp",
     }
     if name in _provider_hosts:
         return _provider_hosts[name]
-    # run / bg_run / exec_code: scope = the capability being exercised
-    # (sandbox profile, or the unsandboxed local-exec scope). compute =
-    # default (no target needed).
-    if name in ("run", "bg_run", "terminal_start", "exec_code"):
+    # run / bg_run / exec_code / pytest: scope = the capability being
+    # exercised (sandbox profile, or the unsandboxed local-exec scope).
+    # compute = default (no target needed).
+    if name in ("run", "bg_run", "terminal_start", "exec_code", "pytest"):
         if args.get("execution") == "local":
             return "local-exec"
         from ..exec.runner import profile_scope
@@ -184,6 +240,13 @@ def _infer_target(name: str, args: dict[str, Any], project_dir: str | None = Non
         host = urlparse(str(args["urls"][0])).netloc
         if host:
             return host
+    # ev_record: a Risk.WRITE tool with NO path arg (it writes to the project's
+    # evidence ledger, not a file). Give it a fixed grantable scope so the
+    # inline gate can register a real grant on "Yes" (otherwise target=None ->
+    # _apply_answer records nothing -> re-dispatch re-raises ToolGate ->
+    # "user declined to allow 'ev_record'" forever). Mirrors whatsapp_send.
+    if name == "ev_record":
+        return "evidence-ledger"
     if name in ("git_push", "git_pr"):
         import subprocess
         try:
@@ -209,6 +272,7 @@ def _gate_question(tool: Tool, args: dict[str, Any], target: str | None) -> dict
         detail = ", ".join(f"{k}={v!r}" for k, v in list(args.items())[:3])
 
     risk_label = {
+        Risk.READ: "Read a file outside the project",
         Risk.EXEC: "Run a command (sandboxed)",
         Risk.EXEC_LOCAL: "Run a command on the host (unsandboxed)",
         Risk.WRITE: "Write to a file",
@@ -224,10 +288,13 @@ def _gate_question(tool: Tool, args: dict[str, Any], target: str | None) -> dict
         ctx_bits.append(f"env: {args['env']}")
     if args.get("cwd"):
         ctx_bits.append(f"cwd: {args['cwd']}")
+    # Remote (SSH) project: make it explicit that this reaches a remote host.
+    if target and (target.startswith("ssh:") or target == "ssh-local"):
+        ctx_bits.append("REMOTE host (ssh)")
     desc = " · ".join(ctx_bits) if ctx_bits else tool.description
 
     options = ["Yes — allow this once", "No — refuse"]
-    if tool.risk in (Risk.WRITE, Risk.DELETE, Risk.EXEC, Risk.EXEC_LOCAL, Risk.NET) and target:
+    if tool.risk in (Risk.READ, Risk.WRITE, Risk.DELETE, Risk.EXEC, Risk.EXEC_LOCAL, Risk.NET) and target:
         options.append("Always allow this scope")
     q = {
         "kind": "single",
@@ -245,8 +312,10 @@ def _gate_question(tool: Tool, args: dict[str, Any], target: str | None) -> dict
         "target": target,
     }
     # A grantable scope means "Yes" can register an ask-once-then-allow grant
-    # and "No" records a session denial. Applies to exec, local-exec, and net.
-    if target and tool.risk in (Risk.EXEC, Risk.EXEC_LOCAL, Risk.NET):
+    # and "No" records a session denial. Applies to exec, local-exec, net, and
+    # write/delete (so "Always allow this scope" can register a persistent
+    # grant for a path or a fixed scope like the evidence ledger).
+    if target and tool.risk in (Risk.EXEC, Risk.EXEC_LOCAL, Risk.NET, Risk.WRITE, Risk.DELETE):
         q["scope"] = target
     return q
 
@@ -285,16 +354,26 @@ def _block_reason(tool: Tool, args: dict[str, Any], target: str | None) -> str:
 # ---- registration of the standard tool families -------------------------------
 
 def build_default_registry() -> ToolRegistry:
-    from . import dww, env_tools, exec_tools, fs, git_tools, meta_tools, net_tools, search, web_tools
+    from . import (dww, env_tools, evidence, exec_tools, fs, git_tools,
+                   meta_tools, net_tools, pytest_tools, search, selfdev,
+                   todolist, web_tools, whatsapp_tools)
 
     reg = ToolRegistry()
     reg.add_many(fs.tools())
     reg.add_many(search.tools())
+    reg.add_many(evidence.tools())
     reg.add_many(exec_tools.tools())
+    reg.add_many(pytest_tools.tools())
     reg.add_many(git_tools.tools())
     reg.add_many(env_tools.tools())
     reg.add_many(meta_tools.tools())
     reg.add_many(web_tools.tools())
     reg.add_many(net_tools.tools())
     reg.add_many(dww.tools())
+    reg.add_many(whatsapp_tools.tools())
+    reg.add_many(todolist.tools())
+    # carrier self-dev tools (service mgmt, run/chat inspection). They are
+    # always REGISTERED but only VISIBLE/dispatchable on self_dev projects
+    # (gated in ToolRegistry.schemas + dispatch).
+    reg.add_many(selfdev.tools())
     return reg

@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from .agent.runner import AgentRunner
 from .channels.base import ChannelRegistry
 from .channels.console import ConsoleChannel
+from .channels.whatsapp import WhatsAppChannel
 from .core import busmod
 from .core.apicatalog import load_catalog
 from .core.config import GlobalConfig
@@ -40,7 +41,7 @@ from .core.signals import Signal, SignalKind
 from .core.state import StateStore
 from .core import tokens as token_mod
 from .core import devices as device_mod
-from .projects.accept import GitAccept
+from .projects.changes import ChangeTracker
 from .projects.create import CreateProjectSpec, create_project
 from .projects.manager import all_projects, get as get_project
 from .tools.base import build_default_registry
@@ -92,7 +93,7 @@ class ProjectIn(BaseModel):
     name: str
     workspace: str
     language: str = "python"
-    mode_default: str = "directed"
+    mode_default: str = "semi-auto"
     allowed_apis: list[str] | None = None
     model: str = ""
     evidence_mcp: bool = False
@@ -121,6 +122,12 @@ class CreateApp:
 
         self.state.channels.add(ConsoleChannel())
         _register_workers(self.state.workers, self.cfg)
+        if self.cfg.whatsapp_enabled:
+            self.state.channels.add(WhatsAppChannel(
+                self.state.workers,
+                target=self.cfg.whatsapp_target,
+                project_id=self.cfg.whatsapp_project_id,
+                password=self.cfg.whatsapp_password))
 
         scheduler = Scheduler(runner.stores, runner.start_task)
         self.state.scheduler = scheduler
@@ -128,6 +135,32 @@ class CreateApp:
         bus = busmod.get_bus()
 
         async def _on_signal(sig: Signal):
+            # WhatsApp inbound: the worker posts a task signal with no
+            # project_id. If a question is pending on the whatsapp channel the
+            # reply is the answer (resolve it); otherwise start a task on the
+            # configured project.
+            if sig.kind == SignalKind.TASK and sig.source == "whatsapp":
+                ch = self.state.channels._channels.get("whatsapp")
+                if ch is not None and isinstance(ch, WhatsAppChannel):
+                    sender = sig.payload.get("from", "")
+                    handled, reply, task_text = ch.route_inbound(
+                        sig.payload.get("text", ""), sig.payload, sender=sender)
+                    if handled:
+                        if reply and sender:
+                            try:
+                                await ch._rpc("send", {"to": sender, "text": reply})
+                            except Exception:
+                                pass
+                        return
+                    sig.payload["text"] = task_text
+                    pid = ch.project_id or sig.project_id
+                    if pid:
+                        mode = Mode(sig.payload.get("mode", self.cfg.default_mode))
+                        await runner.start_task(get_project(pid),
+                                                sig.payload.get("text", ""), mode,
+                                                "whatsapp",
+                                                sig.payload.get("session_id"))
+                    return
             if sig.kind == SignalKind.TASK and sig.project_id:
                 mode = Mode(sig.payload.get("mode", self.cfg.default_mode))
                 await runner.start_task(get_project(sig.project_id),
@@ -197,10 +230,10 @@ class CreateApp:
         async def project_status(project_id: str):
             proj = get_project(project_id)
             store = st.runner.store(project_id)
-            accept = GitAccept(proj.workspace, project_id)
+            tracker = ChangeTracker.get(project_id)
             return {
                 "project": proj.to_dict(),
-                "pending": [p.__dict__ for p in accept.pending()],
+                "pending": tracker.pending(),
                 "recent_actions": store.actions(limit=20),
             }
 
@@ -215,37 +248,36 @@ class CreateApp:
                 mode_default=p.mode_default, allowed_apis=p.allowed_apis,
                 model=p.model, evidence_mcp=p.evidence_mcp,
                 declared_surface=p.declared_surface))
-            accept = GitAccept(cfg.workspace, cfg.id)
-            accept.init()
+            ChangeTracker.get(cfg.id)
             return cfg.to_dict()
 
         @app.get("/projects/{project_id}/pending")
         async def pending(project_id: str):
-            proj = get_project(project_id)
-            return [p.__dict__ for p in GitAccept(proj.workspace, project_id).pending()]
+            get_project(project_id)
+            return ChangeTracker.get(project_id).pending()
 
         @app.post("/projects/{project_id}/accept")
         async def accept(project_id: str, msg: str = "carrier: accept changes"):
-            proj = get_project(project_id)
-            sha = GitAccept(proj.workspace, project_id).accept(msg)
-            return {"accepted": bool(sha), "sha": sha or None}
+            get_project(project_id)
+            kid = ChangeTracker.get(project_id).keep(msg)
+            return {"accepted": bool(kid), "sha": kid or None}
 
         @app.post("/projects/{project_id}/reject")
         async def reject(project_id: str):
-            proj = get_project(project_id)
-            GitAccept(proj.workspace, project_id).reject()
-            return {"rejected": True}
+            get_project(project_id)
+            n = ChangeTracker.get(project_id).reject()
+            return {"rejected": True, "restored": n}
 
         @app.post("/projects/{project_id}/undo")
         async def undo(project_id: str):
-            proj = get_project(project_id)
-            sha = GitAccept(proj.workspace, project_id).undo_last_accept()
-            return {"undone": bool(sha), "sha": sha or None}
+            get_project(project_id)
+            kid = ChangeTracker.get(project_id).undo_last_keep()
+            return {"undone": bool(kid), "sha": kid or None}
 
         @app.get("/projects/{project_id}/history")
         async def history(project_id: str):
-            proj = get_project(project_id)
-            return [c.__dict__ for c in GitAccept(proj.workspace, project_id).history()]
+            get_project(project_id)
+            return ChangeTracker.get(project_id).history()
 
         @app.post("/questions/{qid}/answer")
         async def answer_question(qid: str, a: AnswerIn):

@@ -40,6 +40,20 @@ def _new_id() -> str:
     return "c-" + uuid.uuid4().hex[:8]
 
 
+def _text_of(content: Any) -> str:
+    """The human-readable text of a turn's content.
+
+    ``content`` is usually a plain string; but a turn that carried pasted
+    images stores a multimodal content list (``[{"type":"text",...},
+    {"type":"image_url",...}, ...]``) so the model can see the picture on
+    reload. Extract just the text parts for titles / tails / display.
+    """
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content
+                       if isinstance(p, dict) and p.get("type") == "text")
+    return str(content or "")
+
+
 def _atomic_write(path: Path, obj: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False))
@@ -76,11 +90,18 @@ class ChatStore:
 
     # -- turns ----------------------------------------------------------------
     def append(self, project_id: str, chat_id: str, role: str,
-               content: str, steps: list[dict] | None = None) -> dict[str, Any]:
-        """Append a turn. ``steps`` (optional) is the run's tool-call steps
-        (``[{tool, args, status, ...}]``) so a reloaded chat can restore the
-        collapsible tool steps — including for a run that was STOPPED before it
-        produced a final answer.
+               content: Any, steps: list[dict] | None = None,
+               loop: dict | None = None) -> dict[str, Any]:
+        """Append a turn. ``content`` is the message text, or a multimodal
+        content list (``[{"type":"text","text":...},
+        {"type":"image_url","image_url":{"url":...}}, ...]``) when the turn
+        carried pasted images. ``steps`` (optional) is the run's tool-call
+        steps (``[{tool, args, status, ...}]``) so a reloaded chat can restore
+        the collapsible tool steps — including for a run that was STOPPED
+        before it produced a final answer. ``loop`` (optional) captures an
+        in-run loop-avoidance event (which model(s) cycled, the repeated text,
+        and the resolution) so the expandable "loop" block survives a chat
+        switch / reload.
         """
         if role not in ("user", "assistant"):
             raise ValueError("role must be user or assistant")
@@ -88,11 +109,14 @@ class ChatStore:
         turn = {"role": role, "content": content, "at": time.time()}
         if steps:
             turn["steps"] = steps
+        if loop:
+            turn["loop"] = loop
         chat["turns"].append(turn)
         chat["updated_at"] = time.time()
+
         # auto-title from the first user turn if none set
         if not chat.get("title"):
-            first_user = next((t["content"] for t in chat["turns"]
+            first_user = next((_text_of(t["content"]) for t in chat["turns"]
                                if t["role"] == "user"), "")
             if first_user:
                 chat["title"] = first_user.strip().splitlines()[0][:60]
@@ -119,10 +143,12 @@ class ChatStore:
             except (json.JSONDecodeError, OSError):
                 continue
             c["n_turns"] = len(c.get("turns", []))
-            c["last"] = (c["turns"][-1]["content"][:80]
+            c["last"] = (_text_of(c["turns"][-1]["content"])[:80]
                          if c.get("turns") else "")
             out.append(c)
         out.sort(key=lambda c: c.get("updated_at", 0), reverse=True)
+        for i, c in enumerate(out, start=1):
+            c["num"] = i          # 1 = most recently updated chat
         return out
 
     def resolve(self, project_id: str, ref: str) -> str:
@@ -130,6 +156,7 @@ class ChatStore:
 
         ``"new"``        -> create a fresh chat
         ``"latest"``     -> most recently updated chat (or a fresh one)
+        ``"1"`` / ``2``  -> the Nth most recently updated chat (1 = latest)
         ``"c-abc123"``   -> exact id
         ``"abc123"``     -> unique id-prefix match
         """
@@ -139,6 +166,14 @@ class ChatStore:
         allc = self.list(project_id)
         if ref.lower() == "latest":
             return allc[0]["id"] if allc else self.new(project_id)
+        # numeric reference: 1 = most recently updated chat, 2 = next, ...
+        if ref.isdigit():
+            n = int(ref)
+            if 1 <= n <= len(allc):
+                return allc[n - 1]["id"]
+            raise KeyError(
+                f"chat number {n} out of range for project {project_id} "
+                f"({len(allc)} chat(s) available)")
         # accept the full id, the bare hex (id minus "c-"), or a unique prefix
         def _matches(c: dict) -> bool:
             cid = c["id"]

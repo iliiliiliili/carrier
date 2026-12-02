@@ -16,3 +16,7 @@ __pycache__/
 node_modules/
 
 # carrier runtime state (lives under CARRIER_HOME / ~/.carrier, never in repo)
+
+
+*_qr*.png
+*.bak*

@@ -16,12 +16,59 @@ import re
 from pathlib import Path
 
 from ..core.permissions import Risk
+from ..core.remote import RemoteError, active_remote, remote_resolve
 from .base import Tool, ToolContext, ToolResult
 
 _MAX_RESULTS = 200
 
 
+def _remote_grep(ctx: ToolContext, args: dict) -> ToolResult:
+    """grep over a remote host: run ``grep -rn`` via ssh and parse the output."""
+    from ..core.remote import RemoteTransport
+    rc = ctx.project.remote_config
+    t = RemoteTransport(rc)
+    root = remote_resolve(rc, args.get("path", ""))
+    pattern = args["pattern"]
+    include = args.get("include")
+    max_results = int(args.get("max_results", _MAX_RESULTS))
+    # Build a remote grep command. Use -I (skip binaries), -n (line numbers).
+    # include -> --include=<glob>
+    inc = f" --include={include}" if include else ""
+    # Quote the pattern for the remote shell (single-quote, escape embedded ').
+    def _q(s: str) -> str:
+        return "'" + str(s).replace("'", "'\"'\"'") + "'"
+    cmd = (f"grep -rnI{inc} {_q(pattern)} {_q(root)} 2>/dev/null | head -n {max_results * 3}")
+    try:
+        cp = t._ssh(cmd)
+    except RemoteError as e:
+        # grep exits 1 when there are no matches — that's an empty result, not
+        # an error. Only surface a real failure (exit 2 = bad usage / no dir).
+        if "exit 1" in str(e):
+            return ToolResult.success({"matches": [], "truncated": False})
+        return ToolResult.failure(str(e))
+    matches = []
+    truncated = False
+    for line in cp.stdout.decode(errors="replace").splitlines():
+        # format: <path>:<lineno>:<text>
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        fpath, lineno, text = parts
+        try:
+            rel = os.path.relpath(fpath, root)
+        except ValueError:
+            rel = fpath
+        matches.append({"path": rel, "line": int(lineno) if lineno.isdigit() else 0,
+                        "text": text.strip()[:300]})
+        if len(matches) >= max_results:
+            truncated = True
+            break
+    return ToolResult.success({"matches": matches, "truncated": truncated})
+
+
 def grep(args: dict, ctx: ToolContext) -> ToolResult:
+    if active_remote(ctx.project) is not None:
+        return _remote_grep(ctx, args)
     root = Path(args.get("path", ctx.project.workspace)).expanduser()
     if not root.exists():
         return ToolResult.failure(f"no such path: {root}")
@@ -56,6 +103,21 @@ def _match_include(fp: Path, root: Path, include: str) -> bool:
 
 
 def glob(args: dict, ctx: ToolContext) -> ToolResult:
+    if active_remote(ctx.project) is not None:
+        from ..core.remote import RemoteTransport, remote_resolve
+        rc = ctx.project.remote_config
+        t = RemoteTransport(rc)
+        root = remote_resolve(rc, args.get("path", ""))
+        pattern = args["pattern"]
+        def _q(s: str) -> str:
+            return "'" + str(s).replace("'", "'\"'\"'") + "'"
+        cmd = (f"find {_q(root)} -type f -name {_q(pattern)} 2>/dev/null | head -n 1000")
+        try:
+            cp = t._ssh(cmd)
+        except RemoteError as e:
+            return ToolResult.failure(str(e))
+        files = [ln.strip() for ln in cp.stdout.decode(errors="replace").splitlines() if ln.strip()]
+        return ToolResult.success({"files": sorted(files)[:1000]})
     root = Path(args.get("path", ctx.project.workspace)).expanduser()
     pattern = args["pattern"]
     files = [str(p.relative_to(root)) for p in root.glob(pattern) if p.is_file()]
@@ -157,23 +219,9 @@ def paper_search(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def semantic_search(args: dict, ctx: ToolContext) -> ToolResult:
-    """Delegate to the project's evidence-MCP server (via the runner bridge)."""
-    if not ctx.project.evidence_mcp:
-        return ToolResult.failure(
-            "semantic search requires the evidence MCP, which this project has not adopted. "
-            "Use grep/glob instead, or recreate the project with evidence_mcp=true."
-        )
-    if ctx.evidence is not None:
-        from ..agent.mcp_bridge import McpError
-        try:
-            return ToolResult.success(await ctx.evidence.semantic_search(
-                ctx.project.id, args["query"], int(args.get("limit", 8))))
-        except McpError as e:
-            return ToolResult.failure(
-                f"evidence MCP bridge failed: {e}. "
-                "Use grep/glob instead until the server is available.")
-    return ToolResult.failure(
-        "evidence MCP bridge not attached to this runner (project did not adopt it)")
+    """Backward-compat alias for ev_search (in-process evidence toolset)."""
+    from .evidence import ev_search
+    return await ev_search(args, ctx)
 
 
 def tools() -> list[Tool]:
@@ -210,7 +258,7 @@ def tools() -> list[Tool]:
              {"type": "object", "properties": {"pattern": {"type": "string"},
               "path": {"type": "string"}}, "required": ["pattern"]},
              glob, Risk.READ),
-        Tool("semantic_search", "Evidence-MCP semantic search over the project corpus (requires evidence_mcp).",
+        Tool("semantic_search", "Evidence semantic search over the project corpus (alias for ev_search; requires evidence_mcp).",
              {"type": "object", "properties": {
                  "query": {"type": "string"},
                  "limit": {"type": "integer", "description": "max results (default 8)"}},

@@ -22,17 +22,21 @@ class CreateProjectSpec:
     name: str
     workspace: str
     language: str = "python"            # python | nodejs | web | hardware
-    mode_default: str = "directed"
+    mode_default: str = "semi-auto"
     allowed_apis: list[str] = None     # type: ignore[assignment]
     model: str = ""
     device_id: str | None = None
     evidence_mcp: bool = False
     allow_sandbox_exec: bool = True
+    device_constraints: dict[str, Any] = None  # type: ignore[assignment]
     declared_surface: dict[str, Any] = None  # type: ignore[assignment]
+    remote: dict[str, Any] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.allowed_apis is None:
             self.allowed_apis = ["pypi"] if self.language == "python" else ["npm"]
+        if self.device_constraints is None:
+            self.device_constraints = {}
         if self.declared_surface is None:
             self.declared_surface = {"devices": [], "mounts": [], "network": "allowlist"}
 
@@ -71,15 +75,10 @@ def create_project(spec: CreateProjectSpec) -> ProjectConfig:
     ws = Path(spec.workspace).expanduser().resolve()
     ws.mkdir(parents=True, exist_ok=True)
 
-    # Guard: project *names* are the lookup key (get() by name/prefix).
-    # A duplicate name would make the second project silently unreachable.
-    for p in all_projects():
-        if p.name == spec.name:
-            raise ProjectNameTaken(
-                f"project name {spec.name!r} is already registered for "
-                f"{p.workspace} (id {p.id}). Pick a different name, or delete "
-                f"that registration first.")
-
+    # Project *ids* are the unique lookup key (name-based, e.g. ``demo``,
+    # ``demo-1``). Names may repeat — two projects can both be called "demo"
+    # and are told apart by their id. ``get()`` by exact name returns the first
+    # match; use the id to be unambiguous.
     cfg = ProjectConfig(
         id=new_project_id(spec.name),
         name=spec.name,
@@ -89,8 +88,10 @@ def create_project(spec: CreateProjectSpec) -> ProjectConfig:
         allowed_apis=spec.allowed_apis,
         model=spec.model,
         device_id=spec.device_id,
+        device_constraints=spec.device_constraints,
         evidence_mcp=spec.evidence_mcp,
         allow_sandbox_exec=spec.allow_sandbox_exec,
+        remote=dict(spec.remote or {}),
     )
     if spec.evidence_mcp:
         scaffold_evidence_mcp(ws)

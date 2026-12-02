@@ -64,11 +64,25 @@ class WorkerSupervisor:
         return list(self._specs)
 
     # -- lifecycle ---------------------------------------------------------------
+    # Deterministic per-kind ports. The old ``hash(spec.kind)`` was salted per
+    # Python process (PYTHONHASHSEED), so the SAME worker kind got a DIFFERENT
+    # port on every carrier-web restart — the webapp would probe one port while
+    # a stray worker held another, and health checks never matched. Fixed,
+    # well-known ports keep the supervisor and any manual worker in sync.
+    _KIND_PORTS = {"whatsapp": 9700, "puppeteer": 9880, "kv": 9710}
+
     def _url_for(self, spec: WorkerSpec) -> str:
         if spec.url:
             return spec.url
-        port = spec.port or (self.base_port + 10 * (hash(spec.kind) % 90 + 1))
+        port = spec.port or self._KIND_PORTS.get(spec.kind) or (
+            self.base_port + 10 * (hash(spec.kind) % 90 + 1)
+        )
         return f"http://127.0.0.1:{port}"
+
+    def _proc_alive(self, kind: str) -> bool:
+        """True if a live Popen is cached for ``kind`` (not a dead zombie)."""
+        proc = self._procs.get(kind)
+        return proc is not None and proc.poll() is None
 
     def ensure(self, kind: str) -> str:
         """Return a live base URL for ``kind``, spawning if necessary."""
@@ -79,7 +93,12 @@ class WorkerSupervisor:
         if self._healthy(url):
             self._urls[kind] = url
             return url
-        if spec.command and kind not in self._procs:
+        # Re-spawn when there is NO live worker for this kind — i.e. it was
+        # never started OR a previous Popen has died. The old check
+        # (``kind not in self._procs``) kept a dead Popen cached forever, so a
+        # worker that crashed once was never restarted and every subsequent
+        # call just timed out waiting for a healthz that never came.
+        if spec.command and not self._proc_alive(kind):
             self._spawn(spec, url)
         if not self._wait_healthy(url, timeout=30):
             raise WorkerError(f"worker {kind!r} did not become healthy at {url}")
@@ -154,7 +173,7 @@ class WorkerSupervisor:
         if await self._healthy_async(url):
             self._urls[kind] = url
             return url
-        if spec.command and kind not in self._procs:
+        if spec.command and not self._proc_alive(kind):
             self._spawn(spec, url)
         if not await self._wait_healthy_async(url, timeout=30):
             raise WorkerError(f"worker {kind!r} did not become healthy at {url}")

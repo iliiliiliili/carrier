@@ -58,29 +58,13 @@ def _render(question: dict) -> str:
 def _parse_answer(text: str, question: dict) -> str:
     """Map a raw answer (number, yes/no, or free text) to the chosen option.
 
-    Matching is content-aware: "yes" picks the option that reads like a
-    one-off allow, "no" the option that reads like a refusal — so it stays
-    correct even when an "Always allow" option is present in between.
+    Delegates to the shared :func:`carrier.channels.base.parse_answer` so the
+    console, WhatsApp, and web channels all interpret "1"/"2"/yes/no the same
+    way (content-aware, so it stays correct even when an "Always allow" option
+    sits in between).
     """
-    opts = question.get("options") or []
-    t = text.strip()
-    low = t.lower()
-    if t.isdigit() and 1 <= int(t) <= len(opts):
-        return opts[int(t) - 1]
-
-    def _find(prefixes):
-        for o in opts:
-            if o.strip().lower().startswith(prefixes):
-                return o
-        return None
-
-    if low in ("y", "yes"):
-        return _find(("yes", "allow this", "allow ")) or (opts[0] if opts else "Yes")
-    if low in ("n", "no"):
-        return _find(("no", "refuse", "deny")) or (opts[-1] if opts else "No")
-    if low in ("a", "always", "all"):
-        return _find(("always", "all ")) or t
-    return t
+    from .base import parse_answer
+    return parse_answer(text, question)
 
 
 # ── arrow-key menu (small option sets, interactive tty only) ─────────────

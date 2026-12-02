@@ -9,6 +9,36 @@ from typing import Any
 from ..core.signals import Signal
 
 
+def parse_answer(text: str, question: dict | None) -> str:
+    """Map a raw reply (number, yes/no, or free text) to the chosen option.
+
+    Shared by every channel so a phone/terminal/web reply is interpreted the
+    same way: ``"1"``/``"2"`` pick the 1st/2nd option, ``yes``/``no`` pick the
+    option that reads like an allow / a refusal, and anything else is returned
+    verbatim (free text). Matching is content-aware so it stays correct even
+    when an "Always allow" option sits in between.
+    """
+    opts = (question or {}).get("options") or []
+    t = (text or "").strip()
+    low = t.lower()
+    if t.isdigit() and 1 <= int(t) <= len(opts):
+        return opts[int(t) - 1]
+
+    def _find(prefixes):
+        for o in opts:
+            if o.strip().lower().startswith(prefixes):
+                return o
+        return None
+
+    if low in ("y", "yes"):
+        return _find(("yes", "allow this", "allow ")) or (opts[0] if opts else "Yes")
+    if low in ("n", "no"):
+        return _find(("no", "refuse", "deny")) or (opts[-1] if opts else "No")
+    if low in ("a", "always", "all"):
+        return _find(("always", "all ")) or t
+    return t
+
+
 class Channel(abc.ABC):
     """Bidirectional adapter between an input surface and the signal bus."""
 
@@ -16,6 +46,9 @@ class Channel(abc.ABC):
 
     def __init__(self) -> None:
         self._answer_waiters: dict[str, asyncio.Future] = {}
+        # qid -> question dict, so a raw reply ("1", "yes", "no") can be
+        # mapped to the option it refers to when it resolves the question.
+        self._pending_questions: dict[str, dict] = {}
         self.pending_question_id: str | None = None
 
     # -- inbound ---------------------------------------------------------------
@@ -47,6 +80,7 @@ class Channel(abc.ABC):
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         self._answer_waiters[qid] = fut
+        self._pending_questions[qid] = question
         self.pending_question_id = qid
         body = self._render_question(question)
         await self.send(body)
@@ -54,15 +88,22 @@ class Channel(abc.ABC):
             return await fut
         finally:
             self._answer_waiters.pop(qid, None)
+            self._pending_questions.pop(qid, None)
             if self.pending_question_id == qid:
                 self.pending_question_id = None
 
     def _resolve_pending(self, text: str) -> None:
-        """Resolve the currently pending question on this channel from a reply."""
+        """Resolve the currently pending question on this channel from a reply.
+
+        The raw reply is mapped to the option it refers to (``"1"``/``"2"``/
+        ``yes``/``no``) so downstream gate logic sees the canonical option
+        string, not the shorthand the user typed.
+        """
         qid = self.pending_question_id or next(iter(self._answer_waiters), None)
         fut = self._answer_waiters.get(qid) if qid else None
         if fut is not None and not fut.done():
-            fut.set_result(text.strip())
+            question = self._pending_questions.get(qid)
+            fut.set_result(parse_answer(text, question))
 
     def answer(self, qid: str, value: Any) -> bool:
         """Programmatically answer a pending question (REST /questions endpoint)."""
@@ -77,6 +118,9 @@ class Channel(abc.ABC):
         lines: list[str] = []
         if question.get("header"):
             lines.append(question["header"].upper())
+        # The main question text (set by ask_user / ask_choice).
+        if question.get("question"):
+            lines.append(question["question"])
         if question.get("action"):
             lines.append(question["action"])
         if question.get("description"):

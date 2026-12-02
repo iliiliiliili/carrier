@@ -106,3 +106,33 @@ def test_cli_chat_accepts_resume_flag():
 def test_runner_start_task_accepts_history_kw():
     sig = inspect.signature(AgentRunner.start_task)
     assert "history" in sig.parameters
+
+
+def test_notify_chat_finished_success():
+    runner, proj = _make_runner(_EchoBackend())
+    with patch.object(runner, "_enqueue_notification") as enq:
+        runner.notify_chat_finished(
+            "p-test", ok=True, final="Done with the fix.",
+            duration=12.345, tool_calls=3)
+    enq.assert_called_once()
+    pid, msg = enq.call_args[0]
+    assert pid == "p-test"
+    assert msg["type"] == "chat_finished"
+    assert msg["ok"] is True
+    assert msg["tool_calls"] == 3
+    assert "chat finished" in msg["text"]
+    assert "Done with the fix." in msg["text"]
+    assert "3 tool call(s)" in msg["text"]
+    # formatting path renders the pre-built text verbatim
+    assert runner._format_notification("p-test", msg) == msg["text"]
+
+
+def test_notify_chat_finished_stopped():
+    runner, _ = _make_runner(_EchoBackend())
+    with patch.object(runner, "_enqueue_notification") as enq:
+        runner.notify_chat_finished("p-test", ok=False, reason="stopped")
+    msg = enq.call_args[0][1]
+    assert msg["ok"] is False
+    assert msg["reason"] == "stopped"
+    assert "stopped" in msg["text"]
+    assert "✅" not in msg["text"]

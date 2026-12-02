@@ -170,6 +170,7 @@ class WebChannel(Channel):
         fut: asyncio.Future = loop.create_future()
         self._answer_waiters[qid] = fut
         self._questions[qid] = question
+        self._pending_questions[qid] = question
         self.pending_question_id = qid
         self._hub.broadcast("question", {"qid": qid, "question": question})
         try:
@@ -177,6 +178,7 @@ class WebChannel(Channel):
         finally:
             self._answer_waiters.pop(qid, None)
             self._questions.pop(qid, None)
+            self._pending_questions.pop(qid, None)
             if self.pending_question_id == qid:
                 self.pending_question_id = None
 
@@ -191,10 +193,16 @@ class WebChannel(Channel):
         return None
 
     def answer(self, qid: str, value: Any) -> bool:
-        """Resolve a pending question (called by the REST /questions endpoint)."""
+        """Resolve a pending question (called by the REST /questions endpoint).
+
+        The value is mapped to the option it refers to (a button click already
+        sends the canonical option string, so this is a no-op there; a typed
+        "1"/"yes"/"no" is normalized the same way as the other channels).
+        """
         fut = self._answer_waiters.get(qid)
         if fut is not None and not fut.done():
-            fut.set_result(value)
+            from .base import parse_answer
+            fut.set_result(parse_answer(str(value), self._questions.get(qid)))
             return True
         return False
 

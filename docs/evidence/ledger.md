@@ -1,8 +1,8 @@
 # Evidence Ledger
 
-_20 decision record(s), generated 2026-11-23T09:50:24Z._
+_24 decision record(s), generated 2026-11-29T12:20:23Z._
 
-**Status:** fresh: 20
+**Status:** fresh: 24
 
 ## `carrier`
 
@@ -26,6 +26,30 @@ _20 decision record(s), generated 2026-11-23T09:50:24Z._
 - **Alternatives:**
   - Immediate hard delete of files the agent removes — Irreversible before human acceptance; user explicitly wants recoverability until accept
   - All pushes auto when remote is allowlisted — Main-branch and PR pushes are publication events; user chose confirm-by-default with explicit override
+
+## `carrier.agent.graph.loop_guard`
+
+- **Decision:** Degeneration guard with SAME-MODEL auto-avoid: when the model loops (repeated near-identical output detected on a rolling window), carrier re-prompts the SAME model at most once (_MAX_RETRIES=1) with a break-loop prompt describing the cycled text; no fallback/escalation to a different model ever. The loop_autoavoid event records {attempts, model, prompt} and is surfaced in the UI. On 3 consecutive degenerate runs the cycle resets with a firm give-up message. On auto-avoid success the run steers back with the same model.
+- **Status:** fresh
+- **Rationale:** User requirement: "Do not retry with a different model. Use the same model always. Prompt the model to try and get out of the loop when you auto avoid it and show what was the prompt on expand." Model escalation breaks KV-cache reuse and hides the actual degeneration; a one-shot explicit nudge to the same model preserves context, is cheaper, and the prompt is shown to the user for transparency.
+- **Cited works (model-proposed):**
+  - Reflexion: Language Agents with Verbal Reinforcement Learning — Shunyu Yao et al. [`10.48550/arXiv.2303.11366`]
+  - ReAct: Synergizing Reasoning and Acting in Language Models — Shunyu Yao et al. [`10.48550/arXiv.2210.03629`]
+- **Depends on:** `carrier.core`, `carrier.models`
+- **Evidence:**
+  - 10.21203/rs.3.rs-9096283/v1
+  - ReAct: Synergizing Reasoning and Acting in Language Models
+  - Reflexion: Language Agents with Verbal Reinforcement Learning
+  - 10.65553/als.260113
+  - 10.7554/elife.41925.014
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+- **Alternatives:**
+  - Escalate to a fallback model on loop — User explicitly forbids; loses KV-cache continuity and masks the failure mode
+  - Unbounded same-model retries — Can spin on a genuinely stuck prompt; capped at 1 retry + 3-strike give-up
+  - Hard-stop immediately on first loop — Many loops are transient (streaming artifacts); one nudge recovers most of them at near-zero cost
 
 ## `carrier.apicatalog`
 
@@ -92,6 +116,26 @@ _20 decision record(s), generated 2026-11-23T09:50:24Z._
   - Raw asyncio agent loop (no LangGraph) — Durable interrupt/resume across restarts must be hand-rolled; no standard super-step boundary for steering
   - Node.js core to match the puppeteer/whatsapp stack — User explicitly chose Python + LangGraph; Node remains available via sidecar workers
   - Multi-process workers (one per channel) — Fragments session state; conflicts on shared project worktrees
+
+## `carrier.core.runlog`
+
+- **Decision:** Run progress events (tool_start/tool_done/thinking/assistant_text/loop_autoavoid/…) are mirrored to an append-only JSONL log at ~/.carrier/runs/<sid>.jsonl AS they happen (runner's run_events is a list subclass whose .append mirrors each event to disk), alongside a <sid>.meta.json recording {project_id, chat_id}. The log is best-effort (disk failure never breaks the run), size-capped (~1.5MB, truncating to the most recent half of lines), and deleted once the steps are safely written into the chat transcript. At startup, runs whose log is still present (in flight when the service died) have their steps reconstructed and persisted to the chat as a partial assistant turn ("recovered" note), then finalized. run_snapshot() falls back to the log when the in-memory buffer is gone.
+- **Status:** fresh
+- **Rationale:** User requirement: "make all steps persistent as long as they are available" — steps must survive a service restart mid-run and a page reload. Mirroring events to disk at append-time (WAL / event-sourcing style) is the only way the in-memory run state (wiped on process death) can be recovered; the meta file is what lets orphan recovery route steps back to the correct project+chat after the in-memory session map is gone.
+- **Cited works (model-proposed):**
+  - The Design of the Postgres Write-Ahead Log — Heikki Linnakangas [unresolved]
+  - Event sourcing: patterns and principles for scalable, evolvable systems — Greg Young [unresolved]
+- **Depends on:** `carrier.core`, `carrier.state`
+- **Evidence:**
+  - The Design of the Postgres Write-Ahead Log
+  - 10.5270/esa-fg9m086
+  - 10.5270/esa-nn9onk1
+  - 10.5270/esa-zl819mv
+  - Event sourcing: patterns and principles for scalable, evolvable systems
+- **Alternatives:**
+  - In-memory only, persist only on clean completion — A mid-run restart (common — carrier self-restarts on its own deploys) loses every in-flight step
+  - SQLite per-run event table — Heavier than needed for append-mostly, read-once-recovery data; JSONL gives crash-tolerant appends with no schema migration
+  - Keep logs indefinitely — Unbounded disk growth; steps are already in the chat transcript once finalized, so the log is purely a crash-recovery artifact
 
 ## `carrier.exec`
 
@@ -191,6 +235,24 @@ _20 decision record(s), generated 2026-11-23T09:50:24Z._
   - Event triggers only — Cannot do periodic autonomous maintenance or dependency workflows the user asked for
   - External cron invoking the REST API — Bypasses triage/policy and duplicates scheduling state outside the ledger
 
+## `carrier.webapp.state`
+
+- **Decision:** GET /api/projects/{id}/state?chat_id=X resolves the live run strictly for THAT chat: the session is looked up in the in-memory session map (project_id, chat_id) -> sid, and the response reflects only that chat's run. A chat with no live run returns null even if a sibling chat in the same project has an active run — it never borrows another chat's run. Fallback to the project's newest active run only occurs when chat_id is absent (legacy callers). The runner's chat_stream holds an endpoint semaphore (parallel=1) for the whole stream, so a second chat queues behind the first without cancelling it; /state scoping is what lets each chat's UI re-attach to its own in-flight run after a chat switch.
+- **Status:** fresh
+- **Rationale:** User report: "When I wrote to a second chat, the first chat stopped processing and all its toolcalls/intermediate steps disappeared." Diagnosed as a UI tracking bug (single-slot _active_session pointed at the newest chat) NOT a real stop — the backend gate is blocking and cannot be cancelled. Scoping /state to the chat makes each chat's live-run lookup unambiguous so the UI can restore the correct in-flight steps per chat.
+- **Cited works (model-proposed):**
+  - FastAPI documentation — request-scoped application state — Sebastian Ramirez et al. [unresolved]
+- **Depends on:** `carrier.core`, `carrier.state`
+- **Evidence:**
+  - 10.1377/forefront.20141217.043451
+  - 10.32614/cran.package.qualitranslate
+  - 10.7554/elife.01326.003
+  - FastAPI documentation — request-scoped application state
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+
 ## `carrier_device`
 
 - **Decision:** carrier-device is a sidecar package installed on the machine hosting the LLM server. It registers the device + its model endpoints with carrier core over REST, and on core's request performs KV-cache save/load for a (project, session): real KV via llama-server GET /save-cache-req and POST /load-cache-req, or a context-snapshot fallback when the backend has no KV API (e.g. ollama). It owns local disk LRU eviction under the storage cap; core holds the global policy and the per-project cache index.
@@ -223,3 +285,18 @@ _20 decision record(s), generated 2026-11-23T09:50:24Z._
 - **Alternatives:**
   - Headed browsers by default — Needs a display on the worker host; unnecessary for v1 automation; can be added per-session later
   - Vision-in-the-loop from v1 — No vision-capable backend selected; adds cost and latency to every web step
+
+## `carrier_web.loop_ui`
+
+- **Decision:** Loop events are rendered as an expandable block in the web UI: the cycled/repeated assistant text, the carrier-injected break-loop prompt (shown verbatim in a <pre class="loop-prompt"> so the user sees exactly what carrier sent to break the loop), and the resolution outcome (recovered vs degenerate give-up). Deduped against the degenerate assistant_text event so the message isn't shown twice. Activity entries for loop_autoavoid / loop_degenerate / loop_recover are also emitted.
+- **Status:** fresh
+- **Rationale:** User requirement: "...and show what was the prompt on expand" — transparency about the auto-avoid nudge. Showing the cycled text + the break-loop prompt + the resolution gives the user full evidence of WHY the run paused and HOW it recovered (or why it gave up), without a generic "done" message masking a degeneration.
+- **Depends on:** `carrier.agent.graph.loop_guard`
+- **Evidence:**
+  - 10.1201/9781482273168-25
+  - 10.7554/elife.22195.032
+  - 10.7554/elife.28069.002
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models
+  - Gemini: A Family of Highly Capable Multimodal Models

@@ -11,11 +11,38 @@
     project: null,        // ProjectConfig dict
     chats: [],
     chat: null,           // current chat dict
-    running: false,
-    session: null,        // current session_id
+    running: false,       // derived: true iff the CURRENT chat has a run in flight
+    session: null,        // session_id for the CURRENT chat (steer/resume target)
+    runs: {},             // chatId -> session_id, for every chat with a live run
     es: null,
     _openToolStep: null,  // the <details> step awaiting its tool_done
+    scrollPositions: {},  // chatId -> scrollTop, so switching back restores where you were
+    seenMsgCounts: {},    // chatId -> number of .msg elements present the last time the user was at the bottom
+    workingLine: {},      // chatId -> the model's current working line (latest step)
+    _lastLoopRes: null,   // last loop event's resolution (dedupe the degenerate message)
+    todoCache: {},        // projectId -> {count, done, pending, items[]} (the agent's todo list)
+    todoExpanded: {},     // sessionId -> bool (whether that agent row's todo list is expanded)
   };
+
+  // ── per-chat run tracking ────────────────────────────────────────────────
+  // A run is in flight PER CHAT, not globally: while one chat's model is
+  // working you can still send into any OTHER chat. `state.runs` maps
+  // chatId -> session_id for every live run; `state.running` / `state.session`
+  // are the CURRENT chat's view of that (derived), so the composer, steer
+  // button, and reconcile logic all key off the chat you're actually viewing.
+  function _syncRunning() {
+    const sid = state.chat ? state.runs[state.chat.id] : null;
+    state.running = !!sid;
+    state.session = (sid && sid !== "__pending__") ? sid : null;
+  }
+  function _setRun(chatId, sid) {
+    if (sid) state.runs[chatId] = sid; else delete state.runs[chatId];
+    _syncRunning();
+  }
+  function _clearRun(chatId) {
+    delete state.runs[chatId];
+    _syncRunning();
+  }
 
   // ── tiny helpers ──────────────────────────────────────────────────────────
   async function api(path, opts = {}) {
@@ -38,6 +65,25 @@
     el.hidden = false;
     clearTimeout(toast._t);
     toast._t = setTimeout(() => (el.hidden = true), ms);
+  }
+
+  // ── system notification (browser Notification API) ─────────────────────────
+  // Out-of-band ping so the user knows a run finished even when the tab is in
+  // the background. Permission is requested once, lazily, on the first run
+  // start (a user gesture) so the browser allows it. Best-effort: never throws.
+  function requestNotifyPermission() {
+    try {
+      if ("Notification" in window && Notification.permission === "default") {
+        Notification.requestPermission();
+      }
+    } catch { /* unsupported — ignore */ }
+  }
+  function notifyBrowser(title, body) {
+    try {
+      if (!("Notification" in window) || Notification.permission !== "granted") return;
+      const n = new Notification(title, { body: body || "", icon: "/favicon.svg" });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch { /* ignore */ }
   }
 
   function el(tag, cls, text) {
@@ -172,7 +218,7 @@
     if (state.es) state.es.close();
     const es = new EventSource("/events");
     state.es = es;
-    es.addEventListener("ready", () => setConn(true));
+    es.addEventListener("ready", () => { setConn(true); if (state.running) reconcileRun(); });
     es.addEventListener("ping", () => setConn(true));
     es.addEventListener("progress", (e) => onProgress(JSON.parse(e.data)));
     es.addEventListener("question", (e) => onQuestion(JSON.parse(e.data)));
@@ -195,6 +241,20 @@
     // B (the "output gone unless I reload" bug). When you (re)select the active
     // chat, selectChat replays its progress buffer (same gate, so it's allowed).
     const cid = ev.chat_id;
+    // Track the model's CURRENT working line for the running chat (the latest
+    // step it is on). Recorded for the event's chat even if it isn't on screen,
+    // so the agents panel can show it when that chat is the active one.
+    if (cid && (ev.kind === "tool_start" || ev.kind === "thinking_delta" ||
+                ev.kind === "text_delta" || ev.kind === "steer" ||
+                ev.kind === "interrupt" || ev.kind === "thinking")) {
+      const line = ev.kind === "tool_start" ? (ev.tool || "tool")
+        : ev.kind === "steer" ? ("steer: " + (ev.text || ""))
+        : ev.kind === "interrupt" ? "waiting for input"
+        : ev.kind === "thinking_delta" ? "thinking…"
+        : ev.kind === "text_delta" ? "writing…"
+        : "thinking…";
+      setWorkingLine(cid, line);
+    }
     if (cid && state.chat && cid !== state.chat.id) return;
     showProgress();
     // tool calls build a collapsible chain (VSCode style); everything else is a
@@ -238,7 +298,16 @@
       addActivity("✍", "writing…", "interrupt");
       return;
     } else if (ev.kind === "assistant_text") {
-      // Final prose from the model (or the end of a streamed turn).
+      // Final prose from the model (or the end of a streamed turn). A
+      // degenerate run's closing text is identical to the loop block's
+      // resolution (rendered above) — skip it here so it isn't shown twice.
+      const _t = (ev.text || "").trim();
+      if (_t && _t === state._lastLoopRes) {
+        state._lastLoopRes = null;
+        state._lastLiveText = ev.text;
+        return;
+      }
+      state._lastLoopRes = null;
       if (_liveTextMsg()) { _endLiveText(ev.text); }
       else { addMessage("assistant", ev.text || ""); }
       state._lastLiveText = ev.text;
@@ -264,6 +333,14 @@
       // step-completed marker; the tool row already shows its duration.
     } else if (ev.kind === "steer") {
       addProgressLine("↳ steer: " + (ev.text || ""), "steer");
+    } else if (ev.kind === "loop_autoavoid" || ev.kind === "loop_degenerate" ||
+               ev.kind === "loop_recover") {
+      // In-run loop-avoidance: render an expandable block showing the model's
+      // cycled messages + the resolution. (Also flows to the activity feed.)
+      // Remember the resolution so the degenerate `assistant_text` that follows
+      // (the same string) isn't rendered twice.
+      state._lastLoopRes = (ev.resolution || "").trim() || null;
+      addLoopBlock(ev);
     } else if (ev.kind === "tokens") {
       // Live token usage for the run → footer counter.
       setTokens(ev.total);
@@ -308,12 +385,67 @@
     if (_isNearBottom(container)) container.scrollTop = container.scrollHeight;
   }
 
+  // ── per-chat scroll memory ────────────────────────────────────────────────
+  // Remember where the user was reading in each chat so switching away and
+  // back lands them in the same spot (instead of snapping to the bottom).
+  function _saveScrollForCurrent() {
+    if (!state.chat) return;
+    const t = $("#thread");
+    if (t) state.scrollPositions[state.chat.id] = t.scrollTop;
+  }
+  // Restore a chat's saved scroll position (call right after renderChat).
+  // If we have no saved position (first visit) we stay at the bottom.
+  function _restoreScrollFor(chat) {
+    const t = $("#thread");
+    if (!t || !chat) return;
+    // Baseline for the unread count: whatever is on screen now is "seen".
+    state.seenMsgCounts[chat.id] = t.querySelectorAll(".msg").length;
+    const saved = state.scrollPositions[chat.id];
+    if (saved == null) { t.scrollTop = t.scrollHeight; return; }
+    // Content may still be settling (images, markdown) — apply now and again
+    // after layout settles so the position is accurate.
+    t.scrollTop = saved;
+    requestAnimationFrame(() => { t.scrollTop = saved; });
+  }
+
+  // ── "jump to latest" button ──────────────────────────────────────────────
+  // Shown only when the user has scrolled UP away from the newest messages.
+  function _updateJumpLatest() {
+    const t = $("#thread");
+    const btn = $("#jump-latest");
+    if (!t || !btn) return;
+    if (!t.scrollHeight) { btn.hidden = true; return; }  // empty / mid-rebuild
+    const near = _isNearBottom(t);
+    btn.hidden = near;
+    if (near) {
+      // At the bottom: everything is now "seen" — reset the unread baseline.
+      if (state.chat) state.seenMsgCounts[state.chat.id] = t.querySelectorAll(".msg").length;
+      const c = btn.querySelector(".jl-count");
+      if (c) c.remove();
+      return;
+    }
+    // Unread = messages added since the last time the user was at the bottom.
+    const total = t.querySelectorAll(".msg").length;
+    const seen = state.chat ? (state.seenMsgCounts[state.chat.id] ?? total) : total;
+    const unread = Math.max(0, total - seen);
+    let count = btn.querySelector(".jl-count");
+    if (unread > 0) {
+      if (!count) { count = el("span", "jl-count"); btn.appendChild(count); }
+      count.textContent = unread;
+    } else if (count) count.remove();
+  }
+  function _jumpToLatest() {
+    const t = $("#thread");
+    if (t) t.scrollTop = t.scrollHeight;
+  }
+
   function appendThread(node) {
     const t = $("#thread");
     if (!t) return node;
     const wasNear = _isNearBottom(t);
     t.appendChild(node);
     if (wasNear) t.scrollTop = t.scrollHeight;
+    _updateJumpLatest();
     return node;
   }
 
@@ -335,6 +467,99 @@
     const body = el("div", "thinking-body");
     body.textContent = text;
     det.appendChild(body);
+    appendThread(det);
+    return det;
+  }
+
+  // ── loop-avoidance block ───────────────────────────────────────────────────
+  // An expandable record of an in-run loop-avoidance event: which model(s)
+  // degenerated into a repeat, the text they cycled through, and the message
+  // that tried to resolve it (the auto-avoid retry, or the triage/give-up).
+  // Rendered live on the loop SSE event and replayed from a persisted turn's
+  // `loop` field on chat switch / reload (it must NOT be lost on switch).
+  // `data` is either a live SSE event or a persisted loop object — both carry
+  // `attempts` (list of {model, text}) and/or `resolution`. `content` is the
+  // turn's final prose (passed on the replay path); when it equals the
+  // resolution we skip re-showing the resolution inside the block so the
+  // message isn't duplicated.
+  function addLoopBlock(data, content) {
+    data = data || {};
+    const _content = (content == null) ? "" : String(content).trim();
+    const kind = data.kind || "loop";
+    const isGaveUp = kind === "loop_degenerate";
+    const attempts = Array.isArray(data.attempts) ? data.attempts : [];
+    const model = data.model || (attempts[0] && attempts[0].model) || "";
+    const prompt = String(data.prompt || "").trim();
+    const rep = (data.repeat && typeof data.repeat === "object") ? data.repeat : null;
+    const icon = isGaveUp ? "⚠" : "🔁";
+    const label = isGaveUp
+      ? "gave up — degenerated into a loop"
+      : (kind === "loop_recover")
+        ? `auto-recovery (retry ${data.strike || 1} on ${model || "same model"})`
+        : "auto-avoid — retried the same model to break the loop";
+    const det = el("details", "loop-block run-step");
+    det.dataset.kind = kind;
+    det.setAttribute("data-gaveup", isGaveUp ? "1" : "0");
+    const sum = el("summary", "loop-sum");
+    sum.appendChild(el("span", "loop-icon", icon));
+    sum.appendChild(el("span", "loop-label", label));
+    det.appendChild(sum);
+    // WHAT the detector flagged: the repeated phrase, how many times it
+    // appeared in the block, and how much of the block it spanned.
+    if (rep && rep.phrase) {
+      const headD = el("div", "loop-head", "What was detected:");
+      det.appendChild(headD);
+      const dbox = el("div", "loop-detected");
+      const dmeta = el("div", "loop-attempt-model");
+      dmeta.textContent =
+        (rep.kind === "short_repeat" ? "short phrase repeat" : "paragraph repeat")
+        + ` — “${rep.phrase}” ×${rep.count ?? "?"}`
+        + (rep.coverage != null ? ` (${Math.round(rep.coverage * 100)}% of the block)` : "");
+      dbox.appendChild(dmeta);
+      det.appendChild(dbox);
+    }
+    if (attempts.length) {
+      const head = el("div", "loop-head", "What it cycled through (full block):");
+      det.appendChild(head);
+      attempts.forEach((a) => {
+        const box = el("div", "loop-attempt");
+        const meta = el("div", "loop-attempt-model");
+        meta.textContent = (a.model || model || "model") + " — degenerated";
+        box.appendChild(meta);
+        const t = String((a && a.text) || "").trim();
+        if (t) {
+          const pre = el("pre", "loop-attempt-text");
+          pre.textContent = t;
+          box.appendChild(pre);
+        }
+        det.appendChild(box);
+      });
+    }
+    // The break-loop prompt carrier sent to the SAME model to pull it out of
+    // the loop. Always shown on expand (this is what the user asked to see).
+    if (prompt) {
+      const headP = el("div", "loop-head",
+        isGaveUp
+          ? "The break-loop prompt (sent, model still looped):"
+          : "The break-loop prompt carrier sent to break the loop:");
+      det.appendChild(headP);
+      const preP = el("pre", "loop-prompt");
+      preP.textContent = prompt;
+      det.appendChild(preP);
+    }
+    const res = String(data.resolution || "").trim();
+    // On replay the turn's final prose IS the resolution (persisted as the
+    // message below) — don't render it a second time inside the block.
+    if (res && res !== _content) {
+      const head2 = el("div", "loop-head", "How carrier resolved it:");
+      det.appendChild(head2);
+      const body = el("div", "loop-resolution");
+      body.innerHTML = renderMarkdown(res);
+      det.appendChild(body);
+    }
+    if (!attempts.length && !res && !prompt) {
+      det.appendChild(el("div", "loop-empty", "loop-avoidance triggered"));
+    }
     appendThread(det);
     return det;
   }
@@ -385,6 +610,7 @@
       // Prefer the authoritative final text; fall back to accumulated deltas.
       const src = (finalText != null && finalText.trim()) ? finalText : (d._raw || d.textContent);
       d.innerHTML = renderMarkdown(src);
+      live._rawMd = src;   // keep the original markdown for "copy md"
     }
   }
 
@@ -551,9 +777,26 @@
 
   // A tool-step summary: [label]  $command-or-target  [status].
   // The command is syntax-highlighted like the reference terminal card.
+  // Command-execution tools carry an `execution` arg ("sandbox" default /
+  // "local" = unsandboxed host run) — surface it as a badge right after the
+  // tool name so the user can see at a glance whether it ran sandboxed.
+  const _EXEC_TOOLS = new Set(["run", "bg_run", "exec_code", "pytest", "terminal_start"]);
+  function _execBadge(tool, args) {
+    if (!_EXEC_TOOLS.has(tool)) return null;
+    const exec = (args && args.execution) || "sandbox";
+    const local = exec === "local";
+    const b = el("span", "ts-exec" + (local ? " local" : ""),
+                 local ? "(local)" : "(sandboxed)");
+    b.title = local
+      ? "unsandboxed host run (execution=local)"
+      : "sandboxed run (execution=sandbox)";
+    return b;
+  }
   function _summarize(tool, args, statusText) {
     const sum = el("summary", "tool-sum");
     sum.appendChild(el("span", "ts-tool", tool || "tool"));
+    const badge = _execBadge(tool, args);
+    if (badge) sum.appendChild(badge);
     const target = _primaryTarget(tool, args);
     if (target) {
       const cmd = el("span", "ts-cmd");
@@ -678,14 +921,14 @@
     if (num <= 0) { t.hidden = true; t.textContent = ""; return; }
     t.hidden = false;
     t.textContent = `${num.toLocaleString()} tok`;
-    t.title = "total LLM tokens used in the current run (prompt + completion)";
+    t.title = "model's current working context (last call's prompt + completion tokens)";
   }
 
   // ── composer footer: pending-changes keep/reject controls ─────────────────
   // The project workspace's uncommitted changes surface RIGHT HERE (not just
-  // in Settings→Git): a count chip + keep (commit) / reject (discard) / undo.
-  async function refreshGitPending() {
-    const box = $("#git-pending");
+  // in Settings→Changes): a count chip + keep / reject / undo.
+  async function refreshChangesPending() {
+    const box = $("#changes-pending");
     if (!box || !state.project) { if (box) box.hidden = true; return; }
     let pending = [];
     try { pending = (await api(`/projects/${state.project.id}/pending`)) || []; }
@@ -693,49 +936,56 @@
     if (!pending.length) { box.hidden = true; return; }
     box.hidden = false;
     const n = pending.length;
-    const count = $("#git-pending-count");
+    const count = $("#changes-pending-count");
     count.textContent = `${n} changed`;
-    count.title = pending.map((c) => c.status + " " + c.path).join("\n");
+    count.title = pending.map((c) => c.op + " " + c.path).join("\n");
     count.onclick = openDiff;  // click the count → changed files + diff
+    // undo only makes sense if there is a keep to undo
+    const undo = $("#changes-undo");
+    if (undo) {
+      let hist = [];
+      try { hist = (await api(`/projects/${state.project.id}/history`)) || []; } catch { hist = []; }
+      undo.hidden = !hist.length;
+    }
   }
-  function bindGitPending() {
-    const accept = $("#git-accept");
-    const reject = $("#git-reject");
-    const undo = $("#git-undo");
+  function bindChangesPending() {
+    const accept = $("#changes-keep");
+    const reject = $("#changes-reject");
+    const undo = $("#changes-undo");
     if (accept) accept.onclick = async () => {
       if (!state.project) return;
-      const message = prompt("commit message", "carrier: accept changes");
+      const message = prompt("keep message", "carrier: keep changes");
       if (message == null) return;
       try {
         const r = await api(`/projects/${state.project.id}/accept`,
           { method: "POST", body: { message } });
         toast(`kept ✓ ${r.sha || ""}`);
-        await refreshGitPending();
+        await refreshChangesPending();
       } catch (e) { toast(`keep failed: ${e.message}`); }
     };
     if (reject) reject.onclick = async () => {
       if (!state.project) return;
-      if (!confirm("Reject ALL uncommitted changes in the project workspace?")) return;
+      if (!confirm("Reject ALL pending changes (restore the model's edits)?")) return;
       try {
         await api(`/projects/${state.project.id}/reject`, { method: "POST" });
-        toast("rejected — workspace reverted");
-        await refreshGitPending();
+        toast("rejected — changes restored");
+        await refreshChangesPending();
       } catch (e) { toast(`reject failed: ${e.message}`); }
     };
     if (undo) undo.onclick = async () => {
       if (!state.project) return;
-      if (!confirm("Undo the last keep (reset the workspace one commit)?")) return;
+      if (!confirm("Undo the last keep (restore the pre-keep state)?")) return;
       try {
         const r = await api(`/projects/${state.project.id}/undo`, { method: "POST" });
         toast(`undone → ${r.sha || ""}`);
-        await refreshGitPending();
+        await refreshChangesPending();
       } catch (e) { toast(`undo failed: ${e.message}`); }
     };
   }
 
   // ── diff modal: changed files → per-file unified diff ──────────────
   // Clicking the “N changed” count in the composer footer (or the same row in
-  // Settings→Git) opens this modal: a file list on the left, and the unified
+  // Settings→Changes) opens this modal: a file list on the left, and the unified
   // diff for the selected file on the right (+ green / − red).
   let _diffFiles = [];
 
@@ -784,14 +1034,13 @@
 
   function _diffRow(c, i) {
     const row = el("div", "diff-row" + (i === 0 ? " on" : ""));
-    const isUntracked = c.status.includes("?");
-    const s = isUntracked ? "?" : (c.status[0] || c.status);
+    // carrier-tracked op → status letter badge (M=modified, A=added, D=deleted, R=renamed)
+    const opMap = { write: "M", delete: "D", move: "R", create_dir: "A" };
+    const s = opMap[c.op] || "M";
     const gcls = { M: "sm", A: "sa", D: "sd", R: "sr" };
-    row.appendChild(el("span", "git-status " + (gcls[s] || "sn"), s));
+    row.appendChild(el("span", "chg-status " + (gcls[s] || "sn"), s));
     const name = el("span", "diff-name", c.path); name.title = c.path;
     row.appendChild(name);
-    if (c.added_lines || c.deleted_lines)
-      row.appendChild(el("span", "diff-num", `+${c.added_lines} −${c.deleted_lines}`));
     row.onclick = () => {
       document.querySelectorAll("#diff-list .diff-row").forEach((r) => r.classList.remove("on"));
       row.classList.add("on");
@@ -811,13 +1060,16 @@
     let pending = [];
     try { pending = (await api(`/projects/${state.project.id}/pending`)) || []; } catch { pending = []; }
     _diffFiles = pending;
+    let hist = [];
+    try { hist = (await api(`/projects/${state.project.id}/history`)) || []; } catch { hist = []; }
+    _syncDiffButtons(pending.length > 0, hist.length > 0);
     if (!pending.length) {
       list.appendChild(el("div", "muted", "clean — nothing pending"));
       view.innerHTML = ""; view.appendChild(el("div", "muted", "no changes to show"));
       return;
     }
     pending.forEach((c, i) => list.appendChild(_diffRow(c, i)));
-    // Preselect a specific file (from Settings→Git row click), else the first.
+    // Preselect a specific file (from Settings→Changes row click), else the first.
     const rows = [...list.querySelectorAll(".diff-row")];
     const target = preselectPath
       ? rows.find((r) => r.querySelector(".diff-name")?.textContent === preselectPath)
@@ -827,30 +1079,39 @@
   }
   function closeDiff() { $("#diff-modal").hidden = true; }
 
+  // keep/reject act on the pending set; undo needs a commit to reset to.
+  // All three are only meaningful while there are pending file changes.
+  function _syncDiffButtons(hasPending, hasHistory) {
+    const k = $("#diff-keep"), r = $("#diff-reject"), u = $("#diff-undo");
+    if (k) k.hidden = !hasPending;
+    if (r) r.hidden = !hasPending;
+    if (u) u.hidden = !(hasPending && hasHistory);
+  }
+
   function bindDiff() {
     $("#diff-close").onclick = closeDiff;
     $("#diff-modal").onclick = (e) => { if (e.target === $("#diff-modal")) closeDiff(); };
     const act = (id, fn) => { const b = $(id); if (b) b.onclick = fn; };
     act("#diff-keep", async () => {
       if (!state.project) return;
-      const message = prompt("commit message", "carrier: accept changes");
+      const message = prompt("keep message", "carrier: keep changes");
       if (message == null) return;
       try { const r = await api(`/projects/${state.project.id}/accept`, { method: "POST", body: { message } });
-        toast(`kept ✓ ${r.sha || ""}`); await openDiff(); await refreshGitPending(); }
+        toast(`kept ✓ ${r.sha || ""}`); await openDiff(); await refreshChangesPending(); }
       catch (e) { toast(`keep failed: ${e.message}`); }
     });
     act("#diff-reject", async () => {
       if (!state.project) return;
-      if (!confirm("Reject ALL uncommitted changes in the project workspace?")) return;
+      if (!confirm("Reject ALL pending changes (restore the model's edits)?")) return;
       try { await api(`/projects/${state.project.id}/reject`, { method: "POST" });
-        toast("rejected — workspace reverted"); await openDiff(); await refreshGitPending(); }
+        toast("rejected — changes restored"); await openDiff(); await refreshChangesPending(); }
       catch (e) { toast(`reject failed: ${e.message}`); }
     });
     act("#diff-undo", async () => {
       if (!state.project) return;
-      if (!confirm("Undo the last keep (reset the workspace one commit)?")) return;
+      if (!confirm("Undo the last keep (restore the pre-keep state)?")) return;
       try { const r = await api(`/projects/${state.project.id}/undo`, { method: "POST" });
-        toast(`undone → ${r.sha || ""}`); await openDiff(); await refreshGitPending(); }
+        toast(`undone → ${r.sha || ""}`); await openDiff(); await refreshChangesPending(); }
       catch (e) { toast(`undo failed: ${e.message}`); }
     });
   }
@@ -945,6 +1206,49 @@
     if (btn) btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
   }
 
+  // Drag the right edge of the chats sidebar to resize it. The width is stored
+  // as a CSS custom property on the layout so the grid reflows; persisted to
+  // localStorage so it survives reloads.
+  function bindSidebarResize() {
+    const layout = $("#layout");
+    const handle = $("#sidebar-resize");
+    if (!layout || !handle) return;
+
+    const MIN = 160, MAX = 560;
+    const KEY = "carrier.sidebarW";
+
+    // restore a saved width
+    const saved = parseInt(localStorage.getItem(KEY), 10);
+    if (saved >= MIN && saved <= MAX) layout.style.setProperty("--sidebar-w", saved + "px");
+
+    let startX = 0, startW = 0;
+
+    const onMove = (e) => {
+      const w = Math.max(MIN, Math.min(MAX, startW + (e.clientX - startX)));
+      layout.style.setProperty("--sidebar-w", w + "px");
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      handle.classList.remove("active");
+      document.body.classList.remove("resizing");
+      const cur = parseInt(getComputedStyle(layout).getPropertyValue("--sidebar-w"), 10);
+      if (cur) localStorage.setItem(KEY, String(cur));
+    };
+    const onDown = (e) => {
+      e.preventDefault();
+      startX = e.clientX;
+      const sidebar = layout.querySelector(".sidebar");
+      startW = sidebar ? sidebar.getBoundingClientRect().width : 220;
+      layout.classList.add("resizing");
+      handle.classList.add("active");
+      document.body.classList.add("resizing");
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    };
+    handle.addEventListener("mousedown", onDown);
+  }
+
   // "Continue" — a gentle nudge to the running session (reuses /steer with
   // an empty prompt when the model is idle waiting for input; otherwise it
   // queues a "continue" message that the runner picks up at the next step).
@@ -966,7 +1270,6 @@
     try {
       await api(`/projects/${state.project.id}/cancel`,
                 { method: "POST", body: { session_id: sid } });
-      addProgressLine("⏹ stopping…", "interrupt");
       toast("stop requested");
     } catch (e) {
       toast(`cancel failed: ${e.message}`);
@@ -995,13 +1298,193 @@
     }
   }
 
-  function resetRun() {
-    state.running = false;
-    state.session = null;
-    state._openToolStep = null;
-    hideProgress();
-    setComposerEnabled(true);
+  // Clear the run state for ONE chat (the one that just finished). Does NOT
+  // touch the on-screen chat's UI unless it IS that chat — so finishing a run
+  // in chat B never tears down the composer/progress of chat A you're viewing.
+  function _finishChatRun(chatId) {
+    if (!chatId) return;
+    delete state.runs[chatId];
+    delete state.workingLine[chatId];
+    if (state.chat && state.chat.id === chatId) {
+      state._openToolStep = null;
+      hideProgress();
+      stopReconcile();
+    }
+    _syncRunning();
+    // The run for the chat you're viewing just ended — unlock the composer
+    // (it was in "Steer" mode while running). Without this the input stays
+    // hidden and the button keeps saying "Steer" even after the model is done.
+    if (state.chat && state.chat.id === chatId) setComposerEnabled(true);
     if (state.project) refreshChatList();
+    renderAgents();
+  }
+
+  // Reset the CURRENT chat's run (used when the run you're viewing ends).
+  function resetRun() {
+    if (state.chat) _finishChatRun(state.chat.id);
+    else { state.running = false; state.session = null; setComposerEnabled(true); }
+  }
+
+  // ── active-agents panel (bottom-left) ─────────────────────────────────────
+  // Shows every agent currently working, across all projects, with the project
+  // name. For the chat whose model is active (the one we're viewing / that is
+  // running), the row also shows the model's CURRENT working line (the latest
+  // step it is on). The list is polled from /api/agents so it reflects runs in
+  // OTHER projects too (not just the one selected in the top bar).
+  let _agentsTimer = null;
+  let _agentsCache = [];
+
+  // Record the model's current working line for a chat (driven by onProgress).
+  function setWorkingLine(chatId, text) {
+    if (!chatId) return;
+    state.workingLine[chatId] = text;
+    renderAgents();
+  }
+
+  function renderAgents() {
+    const box = $("#agents");
+    const list = $("#agents-list");
+    const count = $("#agents-count");
+    if (!box || !list) return;
+    const agents = _agentsCache;
+    if (!agents.length) { box.hidden = true; return; }
+    box.hidden = false;
+    if (count) count.textContent = agents.length;
+    list.innerHTML = "";
+    agents.forEach((a) => {
+      const li = el("li", "agent-row" + (a.paused ? " paused" : ""));
+      li.appendChild(el("span", "a-spin"));
+      const proj = el("span", "a-proj", a.project || a.project_id);
+      li.appendChild(proj);
+      // Which device is doing the work (the model backend's host).
+      if (a.device) {
+        const dev = el("span", "a-dev", a.device);
+        dev.title = "device: " + a.device;
+        li.appendChild(dev);
+      }
+      // The current working line is only shown for the chat whose model is
+      // active — i.e. the one we are viewing and that is running.
+      const line = (state.chat && a.chat_id === state.chat.id && state.running)
+        ? state.workingLine[a.chat_id] : null;
+      const st = el("span", "a-state", a.paused ? "paused" : (line || "working"));
+      if (line) st.title = line;
+      li.appendChild(st);
+
+      li.title = (a.project || a.project_id)
+        + (a.device ? " · " + a.device : "")
+        + (line ? " — " + line : "");
+      li.onclick = () => _jumpToAgent(a);
+      list.appendChild(li);
+    });
+  }
+
+  // ── todo list (main text area, collapsed by default) ─────────────────────
+  // The current project's durable todo list, shown at the top of the main
+  // area. Collapsed to a single "☑ done/total" bar by default; clicking it
+  // expands the item list (and collapses again). Always reflects the live
+  // list, whether or not an agent is currently running.
+  function renderTodo() {
+    const box = $("#todo");
+    const toggle = $("#todo-toggle");
+    const countEl = $("#todo-count");
+    const listEl = $("#todo-list");
+    if (!box || !toggle || !listEl) return;
+    const pid = state.project ? state.project.id : null;
+    const todo = pid ? state.todoCache[pid] : null;
+    if (!todo || todo.count === 0) { box.hidden = true; return; }
+    box.hidden = false;
+    const expanded = !!state.todoExpanded["main:" + pid];
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    toggle.classList.toggle("open", expanded);
+    const caret = toggle.querySelector(".todo-caret");
+    if (caret) caret.textContent = expanded ? "▾" : "▸";
+    if (countEl) countEl.textContent = todo.done + "/" + todo.count;
+    listEl.hidden = !expanded;
+    if (expanded) {
+      listEl.innerHTML = "";
+      todo.items.forEach((it) => {
+        const li = el("li", "todo-item" + (it.done ? " done" : ""));
+        li.appendChild(el("span", "todo-mark", it.done ? "✓" : "○"));
+        li.appendChild(el("span", "todo-text", it.text));
+        listEl.appendChild(li);
+      });
+    }
+  }
+
+  // Click an agent row: switch to its project + chat (if it's a web run).
+  async function _jumpToAgent(a) {
+    if (!a.project_id) return;
+    if (state.project && state.project.id !== a.project_id) {
+      await selectProject(a.project_id, a.chat_id || null);
+    } else if (a.chat_id && (!state.chat || state.chat.id !== a.chat_id)) {
+      await selectChat(a.chat_id);
+    }
+  }
+
+  async function pollAgents() {
+    try {
+      const r = await api("/agents");
+      _agentsCache = r.agents || [];
+    } catch { _agentsCache = []; }
+    // Refresh each active agent's project todo list (drives the collapsible
+    // "☑ done/total" toggle in the working row). Also include the currently-
+    // selected project so its list stays visible after the agent finishes.
+    // Dedupe by project id so we only fetch once per project.
+    const pids = [...new Set([
+      ..._agentsCache.map((a) => a.project_id).filter(Boolean),
+      state.project ? state.project.id : null,
+    ].filter(Boolean))];
+    await Promise.all(pids.map(async (pid) => {
+      try { state.todoCache[pid] = await api(`/projects/${pid}/todolist`); }
+      catch { /* no todo list yet — leave whatever we had */ }
+    }));
+    renderAgents();
+    renderTodo();
+  }
+
+  function startAgentsPoll() {
+    if (_agentsTimer) return;
+    pollAgents();
+    _agentsTimer = setInterval(pollAgents, 2000);
+  }
+
+  // ── reconcile a possibly-stuck "working…" state ────────────────────────────
+  // The `result` event is delivered live over SSE. If the SSE connection drops
+  // (network hiccup, reverse-proxy idle timeout, backgrounded tab) the browser
+  // never sees it and stays stuck on "working…" forever — the run actually
+  // finished server-side (the answer is persisted to the chat, which is why a
+  // reload shows it). This reconciles against the server's authoritative state:
+  // if we think a run is in flight but the server says it's done (and a result
+  // was recorded after we started), apply that result and clear the state.
+  let _reconcileTimer = null;
+  async function reconcileRun() {
+    if (!state.running || !state.project) return;
+    // The session id is only known after /send returns; until then there is
+    // nothing to reconcile (and applying a stale result would be wrong).
+    if (!state.session) return;
+    let st;
+    try { st = await api(`/projects/${state.project.id}/state`); }
+    catch { return; }
+    // Check whether OUR specific session is still in flight (the `running`
+    // list contains all live session ids, so this works even with concurrent
+    // runs in different chats).
+    if (st.running && st.running.includes(state.session)) return;
+    const lr = st.last_result;
+    if (!lr) return;                        // no recorded result (e.g. never ran)
+    // Only apply a result that belongs to the run we're tracking (guards
+    // against applying a stale result from a previous run).
+    if (lr.session_id && lr.session_id !== state.session) return;
+    // The run finished but we missed the live event — apply it now.
+    onResult(lr);
+  }
+  function startReconcile() {
+    if (_reconcileTimer) return;
+    _reconcileTimer = setInterval(() => {
+      if (state.running) reconcileRun();
+    }, 4000);
+  }
+  function stopReconcile() {
+    if (_reconcileTimer) { clearInterval(_reconcileTimer); _reconcileTimer = null; }
   }
 
   // Render a question card. Inline in the chat body (always visible) is the
@@ -1091,15 +1574,24 @@
 
   function onResult(res) {
     const wasRunning = state.running;
+    // The run's chat is no longer working — drop its run + working line.
+    // _finishChatRun only tears down the on-screen UI if the finished chat IS
+    // the one you're viewing, so a run ending in another chat never locks or
+    // unlocks the composer of the chat you're in.
+    if (res.chat_id) _finishChatRun(res.chat_id);
+    // Out-of-band "chat finished" ping (works even if the tab is in the
+    // background). The in-page toast/result rendering below still happens.
+    if (res.error) notifyBrowser("carrier — run error", String(res.error));
+    else if (res.cancelled) notifyBrowser("carrier — run stopped", "");
+    else notifyBrowser("carrier — chat finished",
+      (res.final || "").replace(/\s+/g, " ").slice(0, 140));
     // A run finished for a DIFFERENT chat than the one on screen — don't dump
     // its final message into this thread. (When you (re)select that chat, its
     // live assistant_text is replayed, so nothing is lost.)
     if (res.chat_id && state.chat && res.chat_id !== state.chat.id) {
-      resetRun();
       if (state.chat) refreshChatList();
       return;
     }
-    resetRun();
     if (res.tokens) setTokens(res.tokens);   // final token usage for the run
     if (res.error) {
       addMessage("assistant", `⚠️ run error: ${res.error}`);
@@ -1114,10 +1606,18 @@
       if (state._lastLiveText !== final) {
         addMessage("assistant", final);
       }
+      // The run is finished — offer a one-click copy on the last answer.
+      _attachCopyBtn(_lastAssistantMsg());
       addActivity("✓", `done in ${fmtDur(res.duration)}`, "tool-done");
+      // Collapse the finished run's inline tool-call chain into a single
+      // summary row ("Completed N steps in X [+adds −dels]") and place it
+      // before the just-added final message. Best-effort (never blocks the
+      // result rendering if the stats fetch fails).
+      state._runEnd = state._runEnd || Date.now();
+      _statsForChain().then((s) => collapseChain(s)).catch(() => {});
     }
     if (state.chat) refreshChatList();
-    refreshGitPending();   // the run may have left uncommitted changes
+    refreshChangesPending();   // the run may have left uncommitted changes
   }
 
   // ── thread rendering ──────────────────────────────────────────────────────
@@ -1125,13 +1625,14 @@
     const wrap = el("div", "msg " + role);
     wrap.appendChild(el("div", "msg-who", role === "user" ? "you" : "carrier"));
     const body = el("div", "msg-body");
-    if (role === "assistant") body.innerHTML = renderMarkdown(text);
+    if (role === "assistant") { body.innerHTML = renderMarkdown(text); wrap._rawMd = text; }
     else body.textContent = text;
     wrap.appendChild(body);
     const thread = $("#thread");
     const wasNear = _isNearBottom(thread);
     thread.appendChild(wrap);
     if (wasNear) thread.scrollTop = thread.scrollHeight;
+    return wrap;
   }
 
   function clearThread() {
@@ -1145,31 +1646,287 @@
         // Replay this turn's tool-call steps first (they happened before the
         // prose in the live run), so the persisted transcript keeps the model's
         // tool calls — including for a run that was STOPPED before it produced
-        // a final answer.
-        if (Array.isArray(t.steps) && t.steps.length) renderSteps(t.steps);
+        // a final answer. A finished turn's chain is shown COLLAPSED into a
+        // single summary row (matches the live "on finish" collapse).
+        let steps = Array.isArray(t.steps) ? t.steps : [];
+        if (steps.length) {
+          const frag = document.createDocumentFragment();
+          steps.forEach((s) => frag.appendChild(_stepNode(s)));
+          const stepsEls = Array.from(frag.children);
+          appendThread(_chainWrap(stepsEls, null));
+        }
+        // Loop-avoidance evidence (which model cycled, the repeated text, the
+        // resolution). Rendered BEFORE the prose so it reads in order: the loop
+        // happened, then carrier's recovery/prose followed. This is what makes
+        // it survive a chat switch.
+        if (t.loop && (Array.isArray(t.loop.attempts) ? t.loop.attempts.length : true)) {
+          addLoopBlock(t.loop, Array.isArray(t.content) ? null : t.content);
+        }
         if ((t.content || "").trim()) addMessage("assistant", t.content);
       } else {
-        addMessage(t.role, t.content);
+        // user turn: text + any pasted images (content may be a multimodal list)
+        const parts = Array.isArray(t.content) ? t.content : null;
+        const text = parts
+          ? parts.filter((p) => p.type === "text").map((p) => p.text).join("")
+          : (t.content || "");
+        const wrap = addMessage(t.role, text);
+        if (parts) {
+          const imgs = parts.filter((p) => p.type === "image_url");
+          if (imgs.length) {
+            const box = el("div", "att-strip");
+            imgs.forEach((p) => { const i = new Image(); i.src = (p.image_url || {}).url; box.appendChild(i); });
+            (wrap.querySelector(".msg-body") || wrap).appendChild(box);
+          }
+        }
       }
     });
   }
 
+  // One persisted tool-step as a <details> node (shared by renderSteps and
+  // the chain-collapser) — same shape the live run produced.
+  function _stepNode(s) {
+    const det = el("details", "tool-step run-step");
+    det.open = false;
+    const ok = s.ok !== false;
+    const dur = (s.ms != null) ? fmtDur(s.ms / 1000) : (s.duration != null ? fmtDur(s.duration) : "");
+    det.appendChild(_summarize(s.tool, s.args, `${ok ? "✓" : "✗"}${dur ? "  " + dur : ""}`));
+    det.setAttribute("data-ok", ok ? "true" : "false");
+    if (s.args != null) { const a = el("div", "tool-args"); _renderValue(a, s.args); det.appendChild(a); }
+    if (s.error) det.appendChild(el("div", "tool-err", String(s.error)));
+    else if (s.result != null) { const o = el("div", "tool-out"); renderToolResult(o, s.result); det.appendChild(o); }
+    if (s.note) det.appendChild(el("div", "tool-err", String(s.note)));
+    return det;
+  }
+  // Wrap an array of tool-step nodes in a single collapsible summary row.
+  function _chainWrap(stepNodes, stats) {
+    const wrap = el("details", "tool-chain run-step");
+    wrap.dataset.collapsed = "1";
+    const sum = el("summary", "ts-sum");
+    sum.appendChild(el("span", "ts-icon", "▣"));
+    const s = stats || { steps: stepNodes.length, dur: null, additions: 0, deletions: 0 };
+    const verb = s.steps === 1 ? "step" : "steps";
+    const dur = (s.dur && s.dur > 0) ? ` in ${fmtDur(s.dur)}` : "";
+    sum.appendChild(el("span", "ts-label", `Completed ${s.steps} ${verb}${dur}`));
+    if (s.additions || s.deletions) {
+      const st = el("span", "ts-stats");
+      st.appendChild(el("i", "ts-add", `+${s.additions}`));
+      st.appendChild(el("i", "ts-del", `−${s.deletions}`));
+      sum.appendChild(st);
+    }
+    wrap.appendChild(sum);
+    stepNodes.forEach((n) => { n.open = false; wrap.appendChild(n); });
+    wrap.open = false;  // collapsed by default on replay; click to expand
+    return wrap;
+  }
   // Render a persisted turn's tool-call steps (from `chats.append(steps=...)`)
   // as the same collapsible rows the live run produced.
   function renderSteps(steps) {
-    steps.forEach((s) => {
-      const det = el("details", "tool-step run-step");
-      det.open = false;
-      const ok = s.ok !== false;
-      const dur = (s.ms != null) ? fmtDur(s.ms / 1000) : (s.duration != null ? fmtDur(s.duration) : "");
-      det.appendChild(_summarize(s.tool, s.args, `${ok ? "✓" : "✗"}${dur ? "  " + dur : ""}`));
-      det.setAttribute("data-ok", ok ? "true" : "false");
-      if (s.args != null) { const a = el("div", "tool-args"); _renderValue(a, s.args); det.appendChild(a); }
-      if (s.error) det.appendChild(el("div", "tool-err", String(s.error)));
-      else if (s.result != null) { const o = el("div", "tool-out"); renderToolResult(o, s.result); det.appendChild(o); }
-      if (s.note) det.appendChild(el("div", "tool-err", String(s.note)));
-      appendThread(det);
+    steps.forEach((s) => appendThread(_stepNode(s)));
+  }
+
+  // ── image attachments (paste / drop / pick) ──────────────────────────────
+  // Pasted images are resized (longest side ≤ 1536) to keep the request
+  // payload small, then stored as a base64 data-URL (OpenAI-compatible vision
+  // format). The backend forwards them to the LLM as image_url parts and
+  // persists them into the chat so the picture survives a reload.
+  const _MAX_IMG_DIM = 1536;
+  let _images = [];  // [{url, name}]
+
+  function _fileToDataURL(file) {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error || new Error("read failed"));
+      r.readAsDataURL(file);
     });
+  }
+  function _resizeImg(url, maxDim = _MAX_IMG_DIM) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth, h = img.naturalHeight;
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        if (scale === 1) { resolve(url); return; }
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(w * scale));
+        c.height = Math.max(1, Math.round(h * scale));
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/jpeg", 0.85));
+      };
+      img.onerror = () => resolve(url);  // keep original if it can't be decoded
+      img.src = url;
+    });
+  }
+  async function addImage(file) {
+    if (!file || !/^image\//.test(file.type)) { toast("only images can be attached"); return; }
+    try {
+      const raw = await _fileToDataURL(file);
+      const url = await _resizeImg(raw);
+      _images.push({ url, name: file.name || "image" });
+      _renderAttachments();
+    } catch (e) { toast(`attach failed: ${e.message}`); }
+  }
+  function removeImage(i) {
+    _images.splice(i, 1);
+    _renderAttachments();
+  }
+  function _renderAttachments() {
+    const box = $("#composer-attachments");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!_images.length) { box.hidden = true; return; }
+    box.hidden = false;
+    _images.forEach((im, i) => {
+      const chip = el("div", "att-chip");
+      const img = new Image();
+      img.src = im.url; img.alt = im.name || "image";
+      chip.appendChild(img);
+      const rm = el("button", "att-remove", "✕");
+      rm.type = "button";
+      rm.title = "remove image";
+      rm.onclick = () => removeImage(i);
+      chip.appendChild(rm);
+      box.appendChild(chip);
+    });
+  }
+  function resetImages() { _images = []; _renderAttachments(); }
+
+  // ── image lightbox: click any attached image (composer chip or in-thread)
+  // to view it full-size. Delegated so it works for images rendered before
+  // and after this binds (replays, new messages). ──
+  function openLightbox(src) {
+    const lb = $("#lightbox");
+    const img = $("#lightbox-img");
+    if (!lb || !img || !src) return;
+    img.src = src;
+    lb.hidden = false;
+  }
+  function closeLightbox() {
+    const lb = $("#lightbox");
+    if (lb) lb.hidden = true;
+  }
+  function bindLightbox() {
+    // any attached image, wherever it lives in the DOM
+    document.addEventListener("click", (e) => {
+      const t = e.target;
+      if (t && t.tagName === "IMG" &&
+          (t.closest(".att-strip") || t.closest(".att-chip"))) {
+        e.preventDefault();
+        openLightbox(t.currentSrc || t.src);
+      }
+    });
+    const lb = $("#lightbox");
+    if (lb) lb.addEventListener("click", (e) => { if (e.target === lb) closeLightbox(); });
+    const close = $("#lightbox-close");
+    if (close) close.addEventListener("click", closeLightbox);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLightbox(); });
+  }
+
+  // ── copy: "copy last response" + multi-message selection ─────────────────
+  // Text is natively selectable in the thread (drag to select, Ctrl/Cmd+C).
+  // The thinking / tool-call / loop blocks are marked user-select:none in CSS,
+  // so a native drag-selection only grabs the prose — never the tool calls.
+  //   • "copy last"  → copies the most recent assistant message (text only).
+  //   • per-message  → a small "copy" button under each finished answer.
+  function _copyText(text) {
+    if (!text) { toast("nothing to copy"); return; }
+    const done = () => toast("copied " + text.length.toLocaleString() + " chars");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => _copyFallback(text, done));
+    } else _copyFallback(text, done);
+  }
+  function _copyFallback(text, done) {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); }
+    catch { toast("copy failed — select manually"); }
+    document.body.removeChild(ta);
+  }
+
+  // The last assistant message node in the thread (or null).
+  function _lastAssistantMsg() {
+    const msgs = Array.from(document.querySelectorAll("#thread .msg.assistant"));
+    return msgs.length ? msgs[msgs.length - 1] : null;
+  }
+  // Rendered plain text of a message (its .msg-body prose — no tool calls).
+  function _msgText(msgNode) {
+    const body = msgNode && msgNode.querySelector(".msg-body");
+    return body ? body.innerText.trim() : "";
+  }
+  // Original markdown of a message (stored on the node), falling back to text.
+  function _msgMd(msgNode) {
+    return (msgNode && msgNode._rawMd) ? msgNode._rawMd : _msgText(msgNode);
+  }
+
+  // Attach "copy text" + "copy md" buttons to a single assistant message.
+  //   • copy text → the rendered prose (.msg-body innerText)
+  //   • copy md   → the original markdown source (msgNode._rawMd)
+  // Idempotent: re-attaching to the same node is a no-op.
+  function _attachCopyBtn(msgNode) {
+    if (!msgNode || msgNode.querySelector(".msg-copy")) return;
+    const bar = el("div", "msg-copy");
+    const bt = el("button", "ghost", "copy text");
+    bt.type = "button";
+    bt.title = "Copy this message as plain text";
+    bt.onclick = (e) => { e.stopPropagation(); _copyText(_msgText(msgNode)); };
+    const bm = el("button", "ghost", "copy md");
+    bm.type = "button";
+    bm.title = "Copy this message as the original markdown";
+    bm.onclick = (e) => { e.stopPropagation(); _copyText(_msgMd(msgNode)); };
+    bar.appendChild(bt); bar.appendChild(bm);
+    msgNode.appendChild(bar);
+  }
+
+  function bindCopy() {
+    const last = $("#copy-last");
+    if (last) {
+      last.onclick = () => {
+        const m = _lastAssistantMsg();
+        if (!m) { toast("nothing to copy"); return; }
+        _copyText(_msgMd(m));   // "copy last" → original markdown
+      };
+    }
+  }
+
+  // ── completed tool-call chain collapse ───────────────────────────────────
+  // Fold the run's inline tool-step rows into a single collapsible summary
+  // ("Completed N steps in X [+adds −dels]"), preserving thinking blocks,
+  // live text, and progress lines in their original order. Used on result and
+  // by the manual "collapse" button.
+  function _statsForChain() {
+    if (!state.project) return null;
+    const t0 = state._runStart || null;
+    const t1 = state._runEnd || Date.now();
+    // Only count steps NOT already inside a .tool-chain wrapper (previous turns).
+    const steps = Array.from(document.querySelectorAll("#thread .tool-step"))
+      .filter(s => !s.closest(".tool-chain")).length;
+    const dur = (t0 && t1) ? (t1 - t0) / 1000 : null;
+    return api(`/projects/${state.project.id}/diff-stats`)
+      .then((s) => ({ steps, dur, ...s }))
+      .catch(() => ({ steps, dur, additions: 0, deletions: 0 }));
+  }
+  function collapseChain(stats) {
+    const thread = $("#thread");
+    if (!thread) return;
+    // Only collapse steps NOT already inside a .tool-chain wrapper (previous turns).
+    const steps = Array.from(thread.querySelectorAll(".tool-step"))
+      .filter(s => !s.closest(".tool-chain"));
+    if (!steps.length) return;
+    const expandOpen = steps.some((s) => s.open);
+    const wasNear = _isNearBottom(thread);
+    // Position the wrapper where the last step's successor was (so the final
+    // message — which usually follows the steps — stays after the wrapper).
+    let anchor = null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const n = steps[i].nextElementSibling;
+      if (n && !n.classList.contains("tool-step")) { anchor = n; break; }
+    }
+    // Build the wrapper (moves the steps in, detaching them from the thread).
+    const wrap = _chainWrap(steps, stats);
+    wrap.open = expandOpen;
+    thread.insertBefore(wrap, anchor);
+    if (wasNear) thread.scrollTop = thread.scrollHeight;
   }
 
   // ── projects / chats ──────────────────────────────────────────────────────
@@ -1205,6 +1962,8 @@
   async function selectProject(id, chatId = null) {
     const p = state.projects.find((x) => x.id === id);
     if (!p) return;
+    // Remember where we were in the chat we're leaving (project switch).
+    if (state.chat) _saveScrollForCurrent();
     state.project = p;
     const sel = $("#project");
     if (sel) sel.value = id;
@@ -1223,7 +1982,7 @@
     }
     loadCapabilities(id);      // footer capability-group chips
     setTokens(0);              // reset the token counter for the new project
-    refreshGitPending();       // footer keep/reject chip for this project
+    refreshChangesPending();       // footer keep/reject chip for this project
     await refreshChatList();
     if (chatId) {
       const match = state.chats.find((c) => c.id === chatId);
@@ -1247,6 +2006,8 @@
       state.chat = null;
       clearThread();
     }
+    _restoreScrollFor(state.chat);
+    _updateJumpLatest();
     await restoreActiveRun();   // re-attach to a run in flight (if any)
     syncUrl();
   }
@@ -1259,15 +2020,23 @@
   async function restoreActiveRun() {
     if (!state.project) return;
     let st;
-    try { st = await api(`/projects/${state.project.id}/state`); } catch { return; }
+    // Scope the "active run" lookup to THIS chat (the server keys runs per
+    // chat). Without this, the project's most-recent-run slot points at the
+    // newest chat's run and switching back to an older chat that still has a
+    // run in flight reported "nothing in flight" — dropping that chat's live
+    // steps. Passing chat_id fixes the "chat A's steps disappeared" bug.
+    const _cid = state.chat ? `?chat_id=${encodeURIComponent(state.chat.id)}` : "";
+    try { st = await api(`/projects/${state.project.id}/state${_cid}`); } catch { return; }
     if (st.session) {
       // Only re-attach if this run belongs to the chat we're viewing. (When a
       // run is active in a *different* chat, stay idle here — selectChat on
       // that chat will replay its own progress.) st.chat may be absent on an
       // older server; fall back to re-attaching (reload path, chat == active).
       if (st.chat && state.chat && st.chat !== state.chat.id) return;
-      state.session = st.session;
-      state.running = true;
+      // Register the run for THIS chat (per-chat tracking) so the composer,
+      // steer, and reconcile all key off the chat we're viewing.
+      if (state.chat) _setRun(state.chat.id, st.session);
+      startReconcile();
       setComposerEnabled(false);
       resetProgressLines();
       showProgress();
@@ -1288,13 +2057,15 @@
       } catch { /* none pending */ }
       _maybeScroll($("#thread"));
     } else {
-      // Nothing in flight for this project — leave the UI in the idle state
-      // (don't tear down a run that belongs to a different project).
-      if (!state.session) {
-        state.running = false;
-        setComposerEnabled(true);
-        hideProgress();
-      }
+      // Nothing in flight for THIS chat — clear any stale client-side run
+      // tracking and enable the composer. (Previously guarded by
+      // `if (!state.session)`, but state.session was stale after a chat
+      // switch — it still held the previous chat's session id, so the guard
+      // was false and the composer stayed locked in "Steer" even though this
+      // chat is idle.)
+      if (state.chat) _clearRun(state.chat.id);
+      setComposerEnabled(true);
+      hideProgress();
     }
   }
 
@@ -1306,7 +2077,10 @@
     ul.innerHTML = "";
     chats.forEach((c) => {
       const li = el("li", "chat-item" + (state.chat && c.id === state.chat.id ? " active" : ""));
-      li.appendChild(el("span", "chat-title", c.title || c.id));
+      const num = c.num != null ? c.num : "";
+      const title = c.title || `chat ${num}`;
+      li.appendChild(el("span", "chat-num", num));
+      li.appendChild(el("span", "chat-title", title));
       li.appendChild(el("span", "chat-meta", `${c.n_turns} msg`));
       const del = el("button", "ghost chat-del", "✕");
       del.title = "Delete chat";
@@ -1324,17 +2098,21 @@
 
   async function selectChat(id, opts = {}) {
     if (!state.project) return;
+    // Remember where we were in the chat we're leaving (if any).
+    if (state.chat && state.chat.id !== id) _saveScrollForCurrent();
     const chat = await api(`/projects/${state.project.id}/chats/${id}`);
     state.chat = chat;
     renderChat(chat);
-    if (state.running) {
-      // This chat is the one an in-flight run is writing into (or the user
-      // switched away and back). renderChat above only shows PERSISTED turns —
-      // the live steps/thinking/prose are still only in the SSE stream + the
-      // server's progress buffer, so re-overlay them now (no duplication: the
-      // persisted live turn is skipped, see restoreActiveRun).
-      await restoreActiveRun();
-    }
+    _restoreScrollFor(chat);
+    _updateJumpLatest();
+    // Per-chat run state: only THIS chat's in-flight run (if any) drives the
+    // composer / progress panel. A run in a DIFFERENT chat must not lock this
+    // chat's composer — you can still write into it. Ask the SERVER (scoped to
+    // this chat) whether a run is in flight rather than trusting state.runs —
+    // the client may have lost track of this chat's run while it was in
+    // another chat. restoreActiveRun no-ops the UI when there's no run here,
+    // so it is always safe to call.
+    await restoreActiveRun();
     refreshChatList();
     syncUrl();
   }
@@ -1351,16 +2129,36 @@
   // ── send / steer ──────────────────────────────────────────────────────────
   async function send(text) {
     if (!state.project) { toast("select a project first"); return; }
-    if (state.running) { toast("a run is already in flight"); return; }
+    requestNotifyPermission();   // ask once (user gesture) so we can ping on finish
+    // Per-chat guard: only block if THIS chat already has a run in flight.
+    // A run in a different chat must NOT prevent sending here.
+    if (state.chat && state.runs[state.chat.id]) {
+      toast("a run is already in flight in this chat"); return;
+    }
     if (!state.chat) {
       const { chat_id } = await api(`/projects/${state.project.id}/chats`,
                                     { method: "POST", body: { title: "" } });
       state.chat = await api(`/projects/${state.project.id}/chats/${chat_id}`);
       await refreshChatList();
     }
-    addMessage("user", text);
+    const chatId = state.chat.id;
+    // Clear the input now that the message is captured (the text is already in
+    // `text` and rendered into the thread). Without this the sent message
+    // lingers in the box and reappears when the run finishes.
+    $("#composer-input").value = "";
+    // show the user's message WITH any attached images
+    const wrap = addMessage("user", text);
+    if (_images.length) {
+      const box = el("div", "att-strip");
+      _images.forEach((im) => { const i = new Image(); i.src = im.url; box.appendChild(i); });
+      (wrap.querySelector(".msg-body") || wrap).appendChild(box);
+    }
+    // Mark this chat as having a pending run (session_id not yet known).
+    _setRun(chatId, "__pending__");
     setComposerEnabled(false);
-    state.running = true;
+    state._runStart = Date.now();
+    state._runEnd = null;
+    startReconcile();
     showProgress();
     resetProgressLines();
     setPausedUI(false);
@@ -1369,12 +2167,15 @@
     try {
       const { session_id, chat_id } = await api(
         `/projects/${state.project.id}/send`,
-        { method: "POST", body: { text, chat_id: state.chat.id,
-                                 mode: mode || null } });
-      state.session = session_id;
+        { method: "POST", body: { text, chat_id: chatId,
+                                 mode: mode || null,
+                                 images: _images.map((x) => x.url) } });
+      resetImages();
+      // Replace the pending marker with the real session id.
+      _setRun(chat_id, session_id);
       state.chat.id = chat_id;
     } catch (e) {
-      state.running = false;
+      _clearRun(chatId);
       setComposerEnabled(true);
       hideProgress();
       toast(`send failed: ${e.message}`);
@@ -1382,22 +2183,32 @@
   }
 
   function setComposerEnabled(on) {
-    $("#composer-input").disabled = !on;
-    $("#composer-send").disabled = !on;
-    // while running, switch the input to "steer" mode
     const steer = $("#composer-steer");
     const input = $("#composer-input");
     if (!on) {
+      // Switch to "steer" mode. PRESERVE any text the user has typed in the
+      // normal input (don't wipe it) — it is restored when the run finishes.
+      input.disabled = true;
       input.hidden = true;
-      input.value = "";
       steer.hidden = false;
       steer.focus();
     } else {
+      // Back to normal mode. If the user typed a steer message while the model
+      // was running, carry it into the normal input so it isn't lost when the
+      // run finishes (previously `steer.value = ""` wiped it).
+      const pending = steer.value.trim();
       steer.hidden = true;
       steer.value = "";
+      input.disabled = false;
       input.hidden = false;
+      if (pending && !input.value.trim()) input.value = pending;
       input.focus();
     }
+    // The send button stays ENABLED in both modes: in steer mode it sends the
+    // steer (the form's onsubmit routes to steer() while running), in normal
+    // mode it sends the message. Disabling it here was what made "Steer"
+    // unclickable while the model worked.
+    $("#composer-send").disabled = false;
     $("#composer-send").textContent = on ? "Send" : "Steer";
   }
 
@@ -1424,6 +2235,9 @@
       case "tool_done":  return ["✓", `${ev.tool || "tool"} (${fmtDur(ev.duration)})`, "tool-done"];
       case "steer":      return ["↳", `steer: ${ev.text || ""}`, "steer"];
       case "interrupt":  return ["❓", "question", "interrupt"];
+      case "loop_autoavoid": return ["🔁", `auto-avoid — retried ${ev.model || "same model"} to break the loop`, "loop"];
+      case "loop_degenerate": return ["⚠", "degenerated into a loop — stopped", "loop-bad"];
+      case "loop_recover":   return ["🔁", `auto-recovery (retry ${ev.strike || 1}, ${ev.model || "same model"})`, "loop"];
       default:           return ["•", ev.kind || "step", ""];
     }
   }
@@ -1443,7 +2257,7 @@
   }
 
   // ── settings (all CLI capabilities) ──────────────────────────────────────
-  const SETTINGS_TABS = ["projects", "git", "devices", "tokens", "doctor", "service"];
+  const SETTINGS_TABS = ["projects", "changes", "devices", "tokens", "doctor", "service"];
 
   function openSettings(tab) {
     tab = tab || "projects";
@@ -1458,7 +2272,7 @@
   function renderSettingsTab(tab) {
     const body = $("#modal-body");
     body.innerHTML = "";
-    const fn = { projects: renderProjects, git: renderGit, devices: renderDevices,
+    const fn = { projects: renderProjects, changes: renderChanges, devices: renderDevices,
                  tokens: renderTokens, doctor: renderDoctor, service: renderService }[tab];
     Promise.resolve(fn(body)).then(() => {}).catch((e) => {
       body.appendChild(el("div", "error", `⚠ ${e.message}`));
@@ -1514,8 +2328,34 @@
     list.appendChild(el("h4", null, "Projects"));
     state.projects.forEach((p) => {
       const row = el("div", "list-row");
-      row.appendChild(el("span", "lr-name", p.name));
-      row.appendChild(el("span", "lr-meta", `${p.id}  ·  ${p.workspace}  ·  evidence=${p.evidence_mcp}`));
+      // Left column: name + meta (flex:1, min-width:0 so the long path wraps
+      // onto its own line instead of squeezing the controls into a sliver).
+      const main = el("div", "lr-main");
+      main.appendChild(el("span", "lr-name", p.name));
+      const remoteTag = (p.remote && p.remote.enabled && p.remote.host)
+        ? `  ·  🌐 remote: ${p.remote.user ? p.remote.user + "@" : ""}${p.remote.host}` : "";
+      main.appendChild(el("span", "lr-meta", `${p.id}  ·  ${p.workspace}  ·  evidence=${p.evidence_mcp}${remoteTag}`));
+      row.appendChild(main);
+      // Right column: the per-project controls (kept on one line, no flex:1).
+      const actions = el("div", "lr-actions");
+      // Default mode selector (directed / semi-auto / autonomous / ...).
+      const MODES = [["directed", "directed"], ["semi-auto", "semi-auto"],
+                     ["autonomous", "autonomous"], ["cautious", "cautious"],
+                     ["proactive", "proactive"], ["auto-propose", "auto-propose"]];
+      const modeSel = el("select", "finput lr-mode");
+      MODES.forEach(([v, l]) => { const o = el("option", null, l); o.value = v; modeSel.appendChild(o); });
+      modeSel.value = p.mode_default || "semi-auto";
+      modeSel.title = "Default run mode for this project.";
+      modeSel.onchange = async (e) => {
+        e.stopPropagation();
+        try {
+          const updated = await api(`/projects/${p.id}`,
+            { method: "PATCH", body: { mode_default: modeSel.value }});
+          p.mode_default = updated.mode_default;
+          toast(`mode set to ${updated.mode_default} for ${p.name}`);
+        } catch (e2) { toast(`mode change failed: ${e2.message}`); }
+      };
+      actions.appendChild(modeSel);
       // Toggle sandbox-exec auto-allow (opt-in / opt-out per project).
       const sandboxOn = p.allow_sandbox_exec !== false;
       const sb = el("button", "ghost cap-toggle" + (sandboxOn ? " on" : ""),
@@ -1533,7 +2373,18 @@
           renderSettingsTab("projects");
         } catch (e2) { toast(`toggle failed: ${e2.message}`); }
       };
-      row.appendChild(sb);
+      actions.appendChild(sb);
+      // Device-constraints editor (which devices may serve this project).
+      const consBtn = actBtn("device constraints", "ghost", () => openDeviceConstraints(p, body));
+      actions.appendChild(consBtn);
+      // Remote (SSH) endpoint — when set, the agent works on the remote host.
+      const remoteOn = !!(p.remote && p.remote.enabled && p.remote.host);
+      const remoteBtn = actBtn(remoteOn ? `remote: ${p.remote.host}` : "remote (ssh)",
+        remoteOn ? "ghost on" : "ghost", () => openRemoteConfig(p, body));
+      remoteBtn.title = remoteOn
+        ? "This project works on a remote host over SSH. Click to edit."
+        : "Configure a remote SSH host — the agent's file + command tools then operate there.";
+      actions.appendChild(remoteBtn);
       const del = actBtn("delete", "danger", async () => {
         if (!confirm(`Deregister project "${p.name}"? (workspace stays on disk)`)) return;
         try {
@@ -1543,7 +2394,8 @@
           renderSettingsTab("projects");
         } catch (e) { toast(`delete failed: ${e.message}`); }
       });
-      row.appendChild(del);
+      actions.appendChild(del);
+      row.appendChild(actions);
       list.appendChild(row);
     });
     body.appendChild(list);
@@ -1578,14 +2430,157 @@
     body.appendChild(form);
   }
 
-  // -- git ------------------------------------------------------------------
-  async function renderGit(body) {
+  // -- device constraints (which devices may serve a project) ---------------
+  function openDeviceConstraints(p, body) {
+    const old = body.querySelector("#devcons-form");
+    if (old) { old.remove(); return; }
+    const c = p.device_constraints || {};
+    const form = el("form", "settings-form");
+    form.id = "devcons-form";
+    form.appendChild(el("h4", null, `Device constraints — ${p.name}`));
+    form.appendChild(el("div", "muted",
+      "A device must satisfy ALL of these to serve this project's model. " +
+      "Leave a field blank to remove that constraint."));
+
+    const sel = (id, opts, val) => selectInput(id, opts, val || "");
+    form.appendChild(field("min speed",
+      sel("dc-min-speed", [["", "(any)"], ["slow", "slow"], ["normal", "normal"], ["fast", "fast"]], c.min_speed)));
+    form.appendChild(field("max cost",
+      sel("dc-max-cost", [["", "(any)"], ["none", "none"], ["low", "low"], ["medium", "medium"], ["high", "high"]], c.max_cost)));
+    form.appendChild(field("min privacy",
+      sel("dc-min-privacy", [["", "(any)"], ["safe", "safe"], ["normal", "normal"], ["risky", "risky"], ["public", "public"]], c.min_privacy)));
+    form.appendChild(field("max privacy",
+      sel("dc-max-privacy", [["", "(any)"], ["safe", "safe"], ["normal", "normal"], ["risky", "risky"], ["public", "public"]], c.max_privacy)));
+    form.appendChild(field("region", textInput("dc-region", c.region || "", "eu / us / …")));
+    form.appendChild(field("min gpu",
+      sel("dc-min-gpu", [["", "(any)"], ["none", "none"], ["shared", "shared"], ["dedicated", "dedicated"]], c.min_gpu)));
+    form.appendChild(field("require tags (comma-sep)",
+      textInput("dc-require-tags", (c.require_tags || []).join(", "), "gpu, on-prem")));
+    form.appendChild(field("forbid tags (comma-sep)",
+      textInput("dc-forbid-tags", (c.forbid_tags || []).join(", "), "cloud")));
+
+    const readCons = () => {
+      const split = (id) => $(id).value.split(",").map(s => s.trim()).filter(Boolean);
+      const out = {};
+      const set = (k, v) => { if (v) out[k] = v; };
+      set("min_speed", $("#dc-min-speed").value);
+      set("max_cost", $("#dc-max-cost").value);
+      set("min_privacy", $("#dc-min-privacy").value);
+      set("max_privacy", $("#dc-max-privacy").value);
+      set("region", $("#dc-region").value.trim());
+      set("min_gpu", $("#dc-min-gpu").value);
+      const req = split("#dc-require-tags"); if (req.length) out.require_tags = req;
+      const forb = split("#dc-forbid-tags"); if (forb.length) out.forbid_tags = forb;
+      return out;
+    };
+
+    const preview = el("div", "devcons-preview muted");
+    const doPreview = async () => {
+      try {
+        const r = await api("/devices/check", { method: "POST", body: { constraints: readCons() }});
+        preview.textContent = `${r.matching.length} of ${r.devices.length} devices eligible` +
+          (r.matching.length ? `: ${r.matching.join(", ")}` : " — no device matches");
+      } catch (e) { preview.textContent = "preview failed: " + e.message; }
+    };
+
+    form.appendChild(btnRow(
+      actBtn("Preview match", "ghost", doPreview),
+      actBtn("Save", "primary", async (e) => {
+        e.preventDefault();
+        try {
+          const updated = await api(`/projects/${p.id}`,
+            { method: "PATCH", body: { device_constraints: readCons() }});
+          p.device_constraints = updated.device_constraints || {};
+          toast(`saved device constraints for ${p.name}`);
+          form.remove();
+          renderSettingsTab("projects");
+        } catch (e2) { toast(`save failed: ${e2.message}`); }
+      }),
+      actBtn("Cancel", "ghost", () => form.remove()),
+    ));
+    body.insertBefore(form, body.querySelector(".settings-form"));
+    form.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  // -- remote (SSH) endpoint -------------------------------------------------
+  function openRemoteConfig(p, body) {
+    const old = body.querySelector("#remote-form");
+    if (old) { old.remove(); return; }
+    const r = p.remote || {};
+    const form = el("form", "settings-form");
+    form.id = "remote-form";
+    form.appendChild(el("h4", null, `Remote (SSH) — ${p.name}`));
+    form.appendChild(el("div", "muted",
+      "When enabled, the agent's file tools (read/write/list) and command tools " +
+      "(run, exec_code, pytest, git) operate on the REMOTE host over SSH instead " +
+      "of the local workspace. Auth is key-based (ssh-agent / ~/.ssh/config) — " +
+      "no password is stored. Every remote op is grant-gated (ask-once-then-allow)."));
+
+    const en = el("input", "finput"); en.type = "checkbox"; en.id = "rm-enabled";
+    en.checked = !!r.enabled;
+    form.appendChild(field("enable remote", en));
+    form.appendChild(field("host", textInput("rm-host", r.host || "", "example.com  (or an ssh-config alias)")));
+    form.appendChild(field("port", textInput("rm-port", String(r.port || 22), "22")));
+    form.appendChild(field("user", textInput("rm-user", r.user || "", "io")));
+    form.appendChild(field("remote workspace", textInput("rm-ws", r.remote_workspace || "", "/home/io/myproject")));
+    form.appendChild(field("ssh-config alias (optional)", textInput("rm-alias", r.ssh_config || "", "a Host block in ~/.ssh/config")));
+    form.appendChild(field("identity file (optional)", textInput("rm-key", r.identity_file || "", "~/.ssh/id_ed25519")));
+    form.appendChild(field("timeout (s)", textInput("rm-timeout", String(r.timeout || 30), "30")));
+
+    const readRemote = () => ({
+      enabled: $("#rm-enabled").checked,
+      host: $("#rm-host").value.trim(),
+      port: parseInt($("#rm-port").value || "22", 10),
+      user: $("#rm-user").value.trim(),
+      remote_workspace: $("#rm-ws").value.trim(),
+      ssh_config: $("#rm-alias").value.trim(),
+      identity_file: $("#rm-key").value.trim(),
+      timeout: parseInt($("#rm-timeout").value || "30", 10),
+    });
+
+    const status = el("div", "remote-status muted");
+    const doTest = async () => {
+      // Save first so the test uses the current values, then ping.
+      try {
+        await api(`/projects/${p.id}`, { method: "PATCH", body: { remote: readRemote() }});
+        status.textContent = "testing connection…";
+        const res = await api(`/projects/${p.id}/remote/test`, { method: "POST" });
+        status.textContent = res.ok
+          ? `✓ connected to ${res.target}`
+          : `✗ ${res.error || "connection failed"}`;
+        status.className = "remote-status " + (res.ok ? "ok" : "err");
+      } catch (e) { status.textContent = "test failed: " + e.message; }
+    };
+
+    form.appendChild(btnRow(
+      actBtn("Test connection", "ghost", doTest),
+      actBtn("Save", "primary", async (e) => {
+        e.preventDefault();
+        const rr = readRemote();
+        if (rr.enabled && !rr.host) { toast("host is required when remote is enabled"); return; }
+        try {
+          const updated = await api(`/projects/${p.id}`, { method: "PATCH", body: { remote: rr }});
+          p.remote = updated.remote || {};
+          toast(`remote ${p.remote && p.remote.enabled ? "enabled" : "disabled"} for ${p.name}`);
+          form.remove();
+          renderSettingsTab("projects");
+        } catch (e2) { toast(`save failed: ${e2.message}`); }
+      }),
+      actBtn("Cancel", "ghost", () => form.remove()),
+    ));
+    body.insertBefore(form, body.querySelector(".settings-form"));
+    form.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  // -- changes (carrier-tracked keep/reject/undo) ----------------------------
+  async function renderChanges(body) {
+    body.innerHTML = "";
     if (!state.project) {
       body.appendChild(el("div", "muted", "select a project first (top bar)"));
       return;
     }
     const pid = state.project.id;
-    body.appendChild(el("h4", null, `Git — ${state.project.name}`));
+    body.appendChild(el("h4", null, `Changes — ${state.project.name}`));
 
     const [pending, history] = await Promise.all([
       api(`/projects/${pid}/pending`).catch(() => []),
@@ -1594,75 +2589,150 @@
 
     const pb = el("div", "list-block");
     pb.appendChild(el("h4", null, `pending changes (${pending.length})`));
-    if (!pending.length) pb.appendChild(el("div", "muted", "clean — nothing to accept"));
+    if (!pending.length) pb.appendChild(el("div", "muted", "clean — nothing to keep"));
+    const opMap = { write: "M", delete: "D", move: "R", create_dir: "A" };
     const gcls = { M: "sm", A: "sa", D: "sd", R: "sr" };
     pending.forEach((c) => {
       const row = el("div", "list-row click", null);
       row.style.cursor = "pointer";
       row.title = "view diff";
-      row.appendChild(el("span", "git-status" + (gcls[c.status] ? " " + gcls[c.status] : ""),
-        c.status));
+      const s = opMap[c.op] || "M";
+      row.appendChild(el("span", "chg-status" + (gcls[s] ? " " + gcls[s] : ""), s));
       row.appendChild(el("span", "lr-meta", c.path));
-      if (c.added_lines || c.deleted_lines)
-        row.appendChild(el("span", "lr-meta muted", `+${c.added_lines} −${c.deleted_lines}`));
       row.onclick = () => openDiff(c.path);
       pb.appendChild(row);
     });
     body.appendChild(pb);
 
-    const acceptForm = el("div", "inline-form");
-    const msg = textInput("git-msg", "carrier: accept changes");
-    acceptForm.appendChild(msg);
-    acceptForm.appendChild(actBtn("accept", "primary", async () => {
-      try { const r = await api(`/projects/${pid}/accept`, { method: "POST",
-        body: { message: msg.value } }); toast(`accepted ${r.sha || ""}`); renderGit(body); }
-      catch (e) { toast(`accept failed: ${e.message}`); }
-    }));
-    acceptForm.appendChild(actBtn("reject", "danger", async () => {
-      if (!confirm("Discard all uncommitted changes?")) return;
-      try { await api(`/projects/${pid}/reject`, { method: "POST" }); toast("rejected"); renderGit(body); }
-      catch (e) { toast(`reject failed: ${e.message}`); }
-    }));
-    acceptForm.appendChild(actBtn("undo last", async () => {
-      try { const r = await api(`/projects/${pid}/undo`, { method: "POST" });
-        toast(`undone -> ${r.sha || ""}`); renderGit(body); }
-      catch (e) { toast(`undo failed: ${e.message}`); }
-    }));
-    body.appendChild(acceptForm);
+    if (pending.length) {
+      const acceptForm = el("div", "inline-form");
+      const msg = textInput("changes-msg", "carrier: accept changes");
+      acceptForm.appendChild(msg);
+      acceptForm.appendChild(actBtn("keep", "primary", async () => {
+        try { const r = await api(`/projects/${pid}/accept`, { method: "POST",
+          body: { message: msg.value } }); toast(`kept ${r.sha || ""}`); renderChanges(body); }
+        catch (e) { toast(`accept failed: ${e.message}`); }
+      }));
+      acceptForm.appendChild(actBtn("reject", "danger", async () => {
+        if (!confirm("Reject all pending changes (restore the model's edits)?")) return;
+        try { await api(`/projects/${pid}/reject`, { method: "POST" }); toast("rejected"); renderChanges(body); }
+        catch (e) { toast(`reject failed: ${e.message}`); }
+      }));
+      acceptForm.appendChild(actBtn("undo last", async () => {
+        try { const r = await api(`/projects/${pid}/undo`, { method: "POST" });
+          toast(`undone -> ${r.sha || ""}`); renderChanges(body); }
+        catch (e) { toast(`undo failed: ${e.message}`); }
+      }));
+      body.appendChild(acceptForm);
+    }
 
     const hb = el("div", "list-block");
     hb.appendChild(el("h4", null, `history (${history.length})`));
     history.forEach((c) => {
       const row = el("div", "list-row");
-      row.appendChild(el("span", "git-sha", c.sha));
-      row.appendChild(el("span", "lr-meta", `${c.date}  ${c.subject}`));
+      row.appendChild(el("span", "chg-id", c.id));
+      const when = c.timestamp
+        ? new Date(c.timestamp * 1000).toLocaleString() : "";
+      row.appendChild(el("span", "lr-meta", `${when}  ${c.message}`));
       hb.appendChild(row);
     });
     body.appendChild(hb);
   }
 
   // -- devices --------------------------------------------------------------
+  function devStatusPill(status) {
+    const p = el("span", "dev-pill " + (status === "online" ? "on" : "off"));
+    p.textContent = status === "online" ? "● online" : "○ offline";
+    return p;
+  }
+
   async function renderDevices(body) {
-    const devices = await api("/devices").catch(() => []);
+    body.innerHTML = "";
+    let devices, loadErr;
+    try {
+      devices = await api("/devices");
+    } catch (e) {
+      devices = [];
+      loadErr = e.message || String(e);
+    }
     const list = el("div", "list-block");
     list.appendChild(el("h4", null, `Devices (${devices.length})`));
+    if (loadErr) {
+      list.appendChild(el("div", "dev-warn",
+        "⚠ could not load devices: " + loadErr + " — the list below may be empty."));
+    }
     devices.forEach((d) => {
-      const row = el("div", "list-row");
-      row.appendChild(el("span", "lr-name", d.id));
-      row.appendChild(el("span", "lr-meta",
-        `${d.status}  ·  models=${(d.models || []).join(",") || "—"}  ·  kv=${d.kv_backend}`));
+      const row = el("div", "list-row dev-row");
+      const left = el("div", "dev-left");
+      const top = el("div", "dev-top");
+      top.appendChild(el("span", "lr-name", d.id));
+      const meta = el("span", "lr-meta",
+        `  ·  models=${(d.models || []).join(",") || "—"}  ·  kv=${d.kv_backend}  ·  parallel=${d.parallel ?? 1}`);
+      top.appendChild(meta);
+      left.appendChild(top);
+      // tag chips: speed / cost / privacy / region / gpu + free-form tags
+      const chips = el("div", "dev-tags");
+      const tagChip = (label, cls) => {
+        const c = el("span", "tag-chip " + (cls || ""));
+        c.textContent = label;
+        chips.appendChild(c);
+      };
+      if (d.speed) tagChip("⚡" + d.speed, "tag-speed");
+      if (d.cost) tagChip("$" + d.cost, "tag-cost");
+      if (d.privacy) tagChip("🔒" + d.privacy, "tag-privacy");
+      if (d.region) tagChip("📍" + d.region, "tag-region");
+      if (d.gpu && d.gpu !== "none") tagChip("🎮" + d.gpu, "tag-gpu");
+      (d.tags || []).forEach((t) => tagChip(t, "tag-free"));
+      if (chips.childNodes.length) left.appendChild(chips);
+      if (d.warning) {
+        left.appendChild(el("div", "dev-warn", "⚠ " + d.warning));
+      }
+      row.appendChild(left);
+      const right = el("div", "dev-right");
+      right.appendChild(devStatusPill(d.status));
+      right.appendChild(actBtn("probe", "ghost", async () => {
+        toast(`probing ${d.id}…`);
+        try {
+          const r = await api(`/devices/${encodeURIComponent(d.id)}/probe`, { method: "POST" });
+          toast(`${d.id}: ${r.device.status}`);
+          renderDevices(body);
+        } catch (e) { toast(`probe failed: ${e.message}`); }
+      }));
+      right.appendChild(actBtn("edit", "ghost", () => openDeviceEdit(d, body)));
+      right.appendChild(actBtn("delete", "ghost danger", async () => {
+        if (!confirm(`Delete device ${d.id}?`)) return;
+        try {
+          await api(`/devices/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+          toast(`deleted ${d.id}`);
+          renderDevices(body);
+        } catch (e) { toast(`delete failed: ${e.message}`); }
+      }));
+      row.appendChild(right);
       list.appendChild(row);
     });
     body.appendChild(list);
 
     const form = el("form", "settings-form");
-    form.appendChild(el("h4", null, "Register / update device"));
+    form.appendChild(el("h4", null, "Register device"));
     form.appendChild(field("id", textInput("dev-id", "", "llm-host")));
     form.appendChild(field("address", textInput("dev-addr", "", "host:port")));
     form.appendChild(field("models (comma-sep)", textInput("dev-models", "", "qwen3.8:27b")));
     form.appendChild(field("kv backend",
       selectInput("dev-kv", [["none", "none"], ["llama-server", "llama-server"],
                             ["context-snapshot", "context-snapshot"]], "none")));
+    form.appendChild(field("parallel (concurrent reqs)",
+      textInput("dev-parallel", "1", "1 = one at a time; raise if the host can serve several")));
+    form.appendChild(el("h4", null, "Tags (used by project device-constraints)"));
+    form.appendChild(field("speed",
+      selectInput("dev-speed", [["slow", "slow"], ["normal", "normal"], ["fast", "fast"]], "normal")));
+    form.appendChild(field("cost",
+      selectInput("dev-cost", [["none", "none"], ["low", "low"], ["medium", "medium"], ["high", "high"]], "none")));
+    form.appendChild(field("privacy",
+      selectInput("dev-privacy", [["safe", "safe"], ["normal", "normal"], ["risky", "risky"], ["public", "public"]], "normal")));
+    form.appendChild(field("region", textInput("dev-region", "", "eu / us / … (data residency)")));
+    form.appendChild(field("gpu",
+      selectInput("dev-gpu", [["none", "none"], ["shared", "shared"], ["dedicated", "dedicated"]], "none")));
+    form.appendChild(field("tags (comma-sep)", textInput("dev-tags", "", "gpu, on-prem, trusted")));
     form.appendChild(btnRow(actBtn("Register", "primary", async (e) => {
       e.preventDefault();
       const id = $("#dev-id").value.trim();
@@ -1672,6 +2742,11 @@
           id, address: $("#dev-addr").value.trim(),
           models: $("#dev-models").value.split(",").map(s => s.trim()).filter(Boolean),
           kv_backend: $("#dev-kv").value,
+          parallel: parseInt($("#dev-parallel").value, 10) || 1,
+          speed: $("#dev-speed").value, cost: $("#dev-cost").value,
+          privacy: $("#dev-privacy").value, region: $("#dev-region").value.trim(),
+          gpu: $("#dev-gpu").value,
+          tags: $("#dev-tags").value.split(",").map(s => s.trim()).filter(Boolean),
         }});
         toast(`registered ${id}`);
         body.appendChild(codeBlock(`device token: ${r.token}`));
@@ -1679,6 +2754,60 @@
       } catch (e2) { toast(`register failed: ${e2.message}`); }
     })));
     body.appendChild(form);
+  }
+
+  function openDeviceEdit(d, body) {
+    // remove any existing edit form
+    const old = body.querySelector("#dev-edit-form");
+    if (old) old.remove();
+    const form = el("form", "settings-form");
+    form.id = "dev-edit-form";
+    form.appendChild(el("h4", null, `Edit device: ${d.id}`));
+    form.appendChild(field("label", textInput("dev-edit-label", d.label || "", "display label")));
+    form.appendChild(field("address", textInput("dev-edit-addr", d.address || "", "host:port")));
+    form.appendChild(field("models (comma-sep)",
+      textInput("dev-edit-models", (d.models || []).join(", "), "qwen3.8:27b")));
+    form.appendChild(field("kv backend",
+      selectInput("dev-edit-kv", [["none", "none"], ["llama-server", "llama-server"],
+                                  ["context-snapshot", "context-snapshot"]], d.kv_backend || "none")));
+    form.appendChild(field("parallel (concurrent reqs)",
+      textInput("dev-edit-parallel", String(d.parallel ?? 1), "1 = one at a time; raise if the host can serve several")));
+    form.appendChild(el("h4", null, "Tags (used by project device-constraints)"));
+    form.appendChild(field("speed",
+      selectInput("dev-edit-speed", [["slow", "slow"], ["normal", "normal"], ["fast", "fast"]], d.speed || "normal")));
+    form.appendChild(field("cost",
+      selectInput("dev-edit-cost", [["none", "none"], ["low", "low"], ["medium", "medium"], ["high", "high"]], d.cost || "none")));
+    form.appendChild(field("privacy",
+      selectInput("dev-edit-privacy", [["safe", "safe"], ["normal", "normal"], ["risky", "risky"], ["public", "public"]], d.privacy || "normal")));
+    form.appendChild(field("region", textInput("dev-edit-region", d.region || "", "eu / us / … (data residency)")));
+    form.appendChild(field("gpu",
+      selectInput("dev-edit-gpu", [["none", "none"], ["shared", "shared"], ["dedicated", "dedicated"]], d.gpu || "none")));
+    form.appendChild(field("tags (comma-sep)",
+      textInput("dev-edit-tags", (d.tags || []).join(", "), "gpu, on-prem, trusted")));
+    form.appendChild(btnRow(
+      actBtn("Save", "primary", async (e) => {
+        e.preventDefault();
+        try {
+          await api(`/devices/${encodeURIComponent(d.id)}`, { method: "PUT", body: {
+            id: d.id,
+            label: $("#dev-edit-label").value.trim(),
+            address: $("#dev-edit-addr").value.trim(),
+            models: $("#dev-edit-models").value.split(",").map(s => s.trim()).filter(Boolean),
+            kv_backend: $("#dev-edit-kv").value,
+            parallel: parseInt($("#dev-edit-parallel").value, 10) || 1,
+            speed: $("#dev-edit-speed").value, cost: $("#dev-edit-cost").value,
+            privacy: $("#dev-edit-privacy").value, region: $("#dev-edit-region").value.trim(),
+            gpu: $("#dev-edit-gpu").value,
+            tags: $("#dev-edit-tags").value.split(",").map(s => s.trim()).filter(Boolean),
+          }});
+          toast(`saved ${d.id}`);
+          renderDevices(body);
+        } catch (e2) { toast(`save failed: ${e2.message}`); }
+      }),
+      actBtn("Cancel", "ghost", () => form.remove()),
+    ));
+    body.insertBefore(form, body.querySelector(".settings-form"));
+    form.scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
   // -- tokens ---------------------------------------------------------------
@@ -1727,6 +2856,7 @@
 
   // -- service --------------------------------------------------------------
   async function renderService(body) {
+    body.innerHTML = "";
     body.appendChild(el("h4", null, "carrier-web service (systemd)"));
     const s = await api("/web/service").catch((e) => ({ active: false, detail: e.message }));
     const status = el("div", "service-status" + (s.active ? " on" : " off"));
@@ -1760,6 +2890,11 @@
     $("#project").onchange = (e) => selectProject(e.target.value);
     $("#new-chat").onclick = newChat;
     $("#refresh-chats").onclick = refreshChatList;
+    // "jump to latest" — track scroll so the pill appears only when scrolled up
+    const threadEl = $("#thread");
+    if (threadEl) threadEl.addEventListener("scroll", _updateJumpLatest, { passive: true });
+    const jl = $("#jump-latest");
+    if (jl) jl.onclick = _jumpToLatest;
     $("#activity-clear").onclick = () => {
       const list = $("#activity");
       list.innerHTML = '<li class="empty">idle</li>';
@@ -1770,10 +2905,23 @@
     $("#continue-run").onclick = continueRun;
     $("#progress-toggle").onclick = toggleProgressCollapsed;
     bindCapTips();   // footer capability chips: hover tooltip
-    bindGitPending(); // footer keep/reject/undo for the project workspace
+    bindChangesPending(); // footer keep/reject/undo for the project workspace
     bindDiff();       // changed-files → diff modal (opens from the footer count)
+    bindLightbox();  // click any attached image → full-size view
+    bindCopy();      // "copy last" + per-message copy button (text only)
+    // todo list (main area): toggle expand/collapse
+    const todoToggle = $("#todo-toggle");
+    if (todoToggle) todoToggle.onclick = () => {
+      const pid = state.project ? state.project.id : null;
+      if (!pid) return;
+      state.todoExpanded["main:" + pid] = !state.todoExpanded["main:" + pid];
+      renderTodo();
+    };
     // activity panel show/hide (reference UI keeps it collapsed by default)
     $("#panel-toggle").onclick = toggleRail;
+    bindSidebarResize(); // drag the chats sidebar edge to resize it
+    // whatsapp link page
+    $("#whatsapp").onclick = () => window.open("/whatsapp", "_blank");
     // settings modal
     $("#settings").onclick = () => openSettings("projects");
     $("#modal-close").onclick = closeSettings;
@@ -1790,25 +2938,57 @@
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         const v = input.value.trim();
-        if (v) send(v);
+        if (v || _images.length) send(v);
       }
     });
-    const steer = $("#composer-steer");
-    steer.addEventListener("keydown", (e) => {
+    const steerInput = $("#composer-steer");
+    steerInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
-        const v = steer.value.trim();
+        const v = steerInput.value.trim();
         if (v) steer(v);
       }
     });
     $("#composer").onsubmit = (e) => {
       e.preventDefault();
       if (state.running) {
-        const v = steer.value.trim();
+        const v = steerInput.value.trim();
         if (v) steer(v);
       } else {
         const v = input.value.trim();
-        if (v) send(v);
+        if (v || _images.length) send(v);
       }
+    };
+
+    // ── image attach: button + file input, paste, and drop ─────────────────
+    const fileInput = $("#composer-file");
+    const attachBtn = $("#composer-attach");
+    if (attachBtn && fileInput) {
+      attachBtn.onclick = () => fileInput.click();
+      fileInput.onchange = () => {
+        Array.from(fileInput.files || []).forEach((f) => addImage(f));
+        fileInput.value = "";   // allow re-attaching the same file
+      };
+      // paste an image (or drag-drop one) anywhere in the composer
+      const composer = $("#composer");
+      composer.addEventListener("paste", (e) => {
+        const items = Array.from((e.clipboardData || {}).items || []);
+        const imgs = items.filter((it) => it.type && it.type.startsWith("image/"));
+        if (!imgs.length) return;
+        e.preventDefault();
+        imgs.forEach((it) => { const f = it.getAsFile(); if (f) addImage(f); });
+      });
+      composer.addEventListener("dragover", (e) => { e.preventDefault(); });
+      composer.addEventListener("drop", (e) => {
+        e.preventDefault();
+        Array.from((e.dataTransfer || {}).files || [])
+          .forEach((f) => { if (f.type && f.type.startsWith("image/")) addImage(f); });
+      });
+    }
+
+    // ── manual "collapse" for the in-flight / finished tool-call chain ──────
+    const collapseBtn = $("#collapse-steps");
+    if (collapseBtn) collapseBtn.onclick = () => {
+      _statsForChain().then((s) => collapseChain(s)).catch(() => collapseChain(null));
     };
   }
 
@@ -1829,6 +3009,7 @@
   async function boot() {
     bind();
     openSSE();
+    startAgentsPoll();   // bottom-left "active agents" panel (all projects)
     try {
       await loadProjects();
       await restoreFromUrl();

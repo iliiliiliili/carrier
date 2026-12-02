@@ -4,13 +4,23 @@ A mode is a per-run permission set, not a separate agent. The single
 permission check point is :func:`decide`, which every tool call passes
 through before execution:
 
-- ``read``  — always allowed
+- ``read``  — allowed inside the project dir (and free-read prefixes like the
+  scratch dir); OUTSIDE the project dir it requires permission (a grant, or
+  ask-once-then-allow in directed/semi-auto; blocked in autonomous)
 - ``write``/``delete`` — allowed inside the project dir or any granted scope;
   outside a declared surface, requires a permission grant (ask-once-then-allow)
-- ``exec``  — sandboxed: allowed within the project's declared surface, always
-  audited; unsandboxed (``local``): within declared surface runs with a
-  post-hoc notification, outside it is blocked until a grant exists
+- ``exec``  — sandboxed: auto-allowed in semi-auto/autonomous (always audited);
+  in directed it confirms (a grant still allows it); unsandboxed (``local``):
+  within declared surface runs with a post-hoc notification, outside it is
+  blocked until a grant exists
 - ``net``   — always gated by the project's API allowlist
+
+Remote (SSH) projects are treated EXACTLY like local ones: the remote
+workspace is the "project home" (writes/deletes inside it are free, outside
+it are grant-gated). Command execution over SSH has no sandbox (it runs
+directly on the remote host), so it is gated like local unsandboxed exec
+(``local-exec``) under the ``ssh-local`` scope — ask-once-then-allow, blocked
+in autonomous without a grant.
 """
 
 from __future__ import annotations
@@ -30,6 +40,16 @@ class Mode(str, enum.Enum):
     AUTONOMOUS = "autonomous"      # auto within sandbox policy
     CAUTIOUS = "cautious"          # confirm EVERY gated action, even previously granted ones
     PROACTIVE = "proactive"        # autonomous + agent asks for all needed permissions up front
+    AUTO_PROPOSE = "auto-propose"  # autonomous + when a tool fails or is missing, stop and propose a toolset change
+
+
+def is_autonomous_like(mode: Mode) -> bool:
+    """True for modes that never prompt mid-run (autonomous, proactive, auto-propose).
+
+    These modes treat ungranted capabilities as BLOCKED rather than CONFIRM,
+    so the agent must obtain grants up front (declare_needs / request_allow).
+    """
+    return mode in (Mode.AUTONOMOUS, Mode.PROACTIVE, Mode.AUTO_PROPOSE)
 
 
 class Risk(str, enum.Enum):
@@ -38,6 +58,7 @@ class Risk(str, enum.Enum):
     DELETE = "delete"
     EXEC = "exec"
     EXEC_LOCAL = "exec_local"
+    SSH = "ssh"          # remote (SSH) file + command ops on a remote host
     NET = "net"
     META = "meta"
 
@@ -94,6 +115,9 @@ class PermissionRegistry:
         # carrier process. Not persisted (a refusal today is not a grant
         # tomorrow), and it prevents re-prompt loops on graph re-dispatch.
         self._denied: set[str] = set()
+        # session-scoped one-shot allows: (target, risk) pairs the user allowed
+        # "this once" — consumed on the next matching decide() call.
+        self._one_shot: set[tuple[str, Risk]] = set()
 
     # -- denials (session-scoped) ---------------------------------------------
     def deny(self, scope: str) -> None:
@@ -101,10 +125,35 @@ class PermissionRegistry:
         self._denied.add(scope)
 
     def is_denied(self, scope: str) -> bool:
-        return scope in self._denied
+        # Prefix-aware, mirroring Grant.covers: a denial on a FOLDER covers
+        # every path under it (denying /a/b blocks /a/b/c, not /a/bc or /a/x).
+        if scope in self._denied:
+            return True
+        for d in self._denied:
+            if scope.startswith(d.rstrip("/") + "/"):
+                return True
+        return False
 
     def clear_denials(self) -> None:
         self._denied.clear()
+
+    # -- one-shot allows (session-scoped) -------------------------------------
+    # A "Yes — allow this once" answer to a gate that carries a ``target`` but
+    # no grantable ``scope`` (write/delete to an outside path) must allow that
+    # ONE call on re-dispatch, then require confirmation again. Without this the
+    # re-dispatch re-raises ToolGate and the user's "yes" is reported as
+    # "declined" — the exact bug class documented in test_selfdev_tools.
+    def one_shot_allow(self, target: str, risk: Risk) -> None:
+        """Allow ``target`` for ``risk`` exactly once (this session)."""
+        self._one_shot.add((target, risk))
+
+    def consume_one_shot(self, target: str, risk: Risk) -> bool:
+        """True (and consume) if ``target``/``risk`` was one-shot-allowed."""
+        key = (target, risk)
+        if key in self._one_shot:
+            self._one_shot.discard(key)
+            return True
+        return False
 
     # -- grants ----------------------------------------------------------------
     def add_grant(self, scope: str, risk: Risk, run_id: str | None = None,
@@ -162,14 +211,18 @@ def decide(mode: Mode, risk: Risk, *,
            declared_surface: list[str] | None = None,
            allowlist: list[str] | None = None,
            registry: PermissionRegistry | None = None,
-           allow_sandbox_exec: bool = True) -> Decision:
+           allow_sandbox_exec: bool = True,
+           remote: bool = False,
+           remote_workspace: str | None = None,
+           free_read_prefixes: list[str] | None = None) -> Decision:
     """Single permission check point for every tool call.
 
     Returns ALLOW, CONFIRM (ask the user via the originating channel), or
     BLOCK (hard refusal; the agent must request a grant first).
 
     Mode semantics (the "expected agent behaviour" dial):
-    - ``directed``   — confirm any risky action not inside the project home
+    - ``directed``   — confirm any risky action not inside the project home,
+                       AND confirm sandboxed exec (a grant still allows it)
     - ``semi-auto``  — allowlisted hosts / granted scopes run free, rest confirm
     - ``autonomous`` — never prompts mid-run; anything ungranted is BLOCKED
                        (the agent must have pre-granted via request_allow)
@@ -179,6 +232,10 @@ def decide(mode: Mode, risk: Risk, *,
     - ``proactive``  — autonomous's gates (no mid-run prompts), PLUS the
                        system prompt obliges the agent to obtain ALL needed
                        grants up front (declare_needs / request_allow)
+    - ``auto-propose`` — autonomous's gates (no mid-run prompts), PLUS: when a
+                       tool fails or does not exist, the agent STOPS and calls
+                       propose_toolset to suggest how to change the toolset so
+                       its work goes better (the user accepts or declines)
 
     When no registry is supplied, an empty (non-persistent) one is used so a
     bare ``decide`` call never reads or writes the shared grants file.
@@ -189,10 +246,68 @@ def decide(mode: Mode, risk: Risk, *,
     touch the host). ``device`` (hardware) is NOT covered and still requires a
     grant; ``local-exec`` (unsandboxed host run) is a different risk level and
     is always gated.
+
+    ``remote`` (bool): the project is a REMOTE (SSH) project. When True the
+    operation is treated exactly like a local one: ``remote_workspace`` becomes
+    the "project home" for write/delete (free inside, grant-gated outside).
+    Command execution over SSH has NO sandbox (it runs directly on the remote
+    host), so the caller normalizes it to the ``ssh-local`` scope — gated
+    exactly like local unsandboxed exec (``local-exec``): ask-once-then-allow,
+    blocked in autonomous without a grant.
+
+    ``free_read_prefixes`` (list of path prefixes, e.g. the per-run scratch
+    dir): reads under any of these are always ALLOW even though they are
+    outside the project dir. This keeps the agent able to read its own
+    scratch results without a permission prompt.
     """
     registry = registry or PermissionRegistry(persistent=False)
 
-    if risk == Risk.READ or risk == Risk.META:
+    if risk == Risk.META:
+        return Decision.ALLOW
+
+    if risk == Risk.READ:
+        # Reading inside the project dir (or a free-read prefix like the
+        # scratch dir) is always allowed. Reading OUTSIDE the project dir
+        # requires permission (same semantics as write/delete outside):
+        #   - grant for the path (risk "read") -> ALLOW
+        #   - directed/semi-auto/cautious -> CONFIRM (ask-once-then-allow)
+        #   - autonomous/proactive -> BLOCK (must pre-grant)
+        if target and project_dir:
+            # Inside project dir: free
+            if target == project_dir or target.startswith(project_dir.rstrip("/") + "/"):
+                return Decision.ALLOW
+            # Free-read prefixes (e.g. scratch dir): free
+            if free_read_prefixes:
+                for prefix in free_read_prefixes:
+                    if target == prefix or target.startswith(prefix.rstrip("/") + "/"):
+                        return Decision.ALLOW
+            # Outside project dir: gate it
+            if registry.strict_forbidden(risk, target):
+                return Decision.CONFIRM
+            if mode != Mode.CAUTIOUS and registry.has_grant(target, Risk.READ):
+                return Decision.ALLOW
+            if registry.is_denied(target):
+                return Decision.BLOCK
+            if is_autonomous_like(mode):
+                return Decision.BLOCK
+            return Decision.CONFIRM
+        # No target or no project_dir: can't determine boundary -> allow
+        return Decision.ALLOW
+
+    # Remote (SSH) project: treat it EXACTLY like a local project. The remote
+    # workspace is the "project home" (free writes inside, grant-gated outside).
+    # Command execution over SSH has NO sandbox (it runs directly on the remote
+    # host), so the caller normalizes it to the ``ssh-local`` scope — gated
+    # exactly like local unsandboxed exec (``local-exec``). We set the project
+    # home and fall through to the shared logic below.
+    if remote:
+        if project_dir is None and remote_workspace:
+            project_dir = remote_workspace
+
+    # A "Yes — allow this once" answer (target without a grantable scope) is
+    # recorded here and consumed on the re-dispatch, so the single call passes
+    # the gate instead of being reported as "declined".
+    if target and registry.consume_one_shot(target, risk):
         return Decision.ALLOW
 
     if risk == Risk.NET:
@@ -212,7 +327,7 @@ def decide(mode: Mode, risk: Risk, *,
                 return Decision.ALLOW
             if registry.is_denied(target):
                 return Decision.BLOCK
-        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
+        if is_autonomous_like(mode):
             return Decision.BLOCK
         return Decision.CONFIRM
 
@@ -231,7 +346,7 @@ def decide(mode: Mode, risk: Risk, *,
         # agent may ask (ask-once-then-allow). Autonomous/proactive: hard-block
         # — the agent must first obtain a grant via request_allow (no
         # unattended external writes).
-        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
+        if is_autonomous_like(mode):
             return Decision.BLOCK
         return Decision.CONFIRM
 
@@ -250,18 +365,22 @@ def decide(mode: Mode, risk: Risk, *,
             # Auto-allow sandboxed exec (compute / web / web_scratch / build) by
             # default — the project can turn this off via ``allow_sandbox_exec``.
             # CAUTIOUS re-confirms even auto-allowed scopes (a deliberate
-            # choice to be asked every time). ``device`` (hardware) and
-            # ``local-exec`` are NOT covered and still require a grant.
-            if mode != Mode.CAUTIOUS and allow_sandbox_exec and target != "sandbox:device":
+            # choice to be asked every time). DIRECTED also confirms sandboxed
+            # exec (a grant still allows it — ask-once-then-allow). ``device``
+            # (hardware) and ``local-exec`` (unsandboxed host) are NOT covered
+            # and still require a grant. ``ssh-local`` (remote command exec —
+            # no sandbox over SSH) is gated the same way as ``local-exec``.
+            if (mode not in (Mode.CAUTIOUS, Mode.DIRECTED) and allow_sandbox_exec
+                    and target not in ("sandbox:device", "ssh-local")):
                 return Decision.ALLOW
-            if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
+            if is_autonomous_like(mode):
                 return Decision.BLOCK
             return Decision.CONFIRM
         # No target (default compute profile).
+        if mode in (Mode.CAUTIOUS, Mode.DIRECTED):
+            return Decision.CONFIRM
         if allow_sandbox_exec:
             return Decision.ALLOW
-        if mode == Mode.DIRECTED:
-            return Decision.CONFIRM
         return Decision.ALLOW
 
     if risk == Risk.EXEC_LOCAL:
@@ -279,7 +398,7 @@ def decide(mode: Mode, risk: Risk, *,
             return Decision.ALLOW
         if registry.is_denied(scope):
             return Decision.BLOCK
-        if mode in (Mode.AUTONOMOUS, Mode.PROACTIVE):
+        if is_autonomous_like(mode):
             return Decision.BLOCK
         return Decision.CONFIRM
 
